@@ -6,6 +6,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
+using System.Net.NetworkInformation;
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -25,6 +28,11 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
     private readonly LunaLinkOutbox _outbox;
     private LunaLinkConnection? _connection;
     private bool _registered;
+
+    private readonly ConcurrentDictionary<Guid, bool> _seenTags = new();
+    private bool _isLicenseValid = false;
+    private DateTimeOffset? _lastSuccessfulValidationTime = null;
+    private static readonly HttpClient _httpClient = new HttpClient();
 
     private DateTime _lastCpuTime = DateTime.MinValue;
     private TimeSpan _lastProcessorTime;
@@ -46,6 +54,9 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _logger.LogInformation("LunaLink Client started. Target: {Host}:{Port}", _options.MasterHost, _options.Port);
+
+        // Start periodic license validation task
+        _ = Task.Run(() => LicenseValidationLoop(stoppingToken), stoppingToken);
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -173,14 +184,40 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
     public async Task SendTagDeltaAsync(IEnumerable<(Guid tagId, object? value, LunaLinkQuality quality, DateTimeOffset timestamp, LunaLinkDataType dataType)> deltas, CancellationToken ct = default)
     {
-        var deltaItems = deltas.Select(d => new TagDeltaItem
+        var allowedDeltas = new List<TagDeltaItem>();
+        foreach (var d in deltas)
         {
-            TagId = LunaLinkSerializer.GuidToBytes(d.tagId),
-            ValueBytes = LunaLinkValueEncoder.Encode(d.value, d.dataType),
-            Quality = (byte)d.quality,
-            TimestampMs = d.timestamp.ToUnixTimeMilliseconds(),
-            DataType = (byte)d.dataType
-        }).ToArray();
+            if (_seenTags.ContainsKey(d.tagId))
+            {
+                allowedDeltas.Add(new TagDeltaItem
+                {
+                    TagId = LunaLinkSerializer.GuidToBytes(d.tagId),
+                    ValueBytes = LunaLinkValueEncoder.Encode(d.value, d.dataType),
+                    Quality = (byte)d.quality,
+                    TimestampMs = d.timestamp.ToUnixTimeMilliseconds(),
+                    DataType = (byte)d.dataType
+                });
+            }
+            else if (_seenTags.Count < 50 || _isLicenseValid)
+            {
+                _seenTags.TryAdd(d.tagId, true);
+                allowedDeltas.Add(new TagDeltaItem
+                {
+                    TagId = LunaLinkSerializer.GuidToBytes(d.tagId),
+                    ValueBytes = LunaLinkValueEncoder.Encode(d.value, d.dataType),
+                    Quality = (byte)d.quality,
+                    TimestampMs = d.timestamp.ToUnixTimeMilliseconds(),
+                    DataType = (byte)d.dataType
+                });
+            }
+            else
+            {
+                _logger.LogWarning("LunaLink License Warning: Tag '{TagId}' ignored. Freemium mode is limited to 50 unique tags. Register a license key from lunasoft.az to support unlimited tags.", d.tagId);
+            }
+        }
+
+        if (allowedDeltas.Count == 0) return;
+        var deltaItems = allowedDeltas.ToArray();
 
         bool sent = false;
         if (_connection?.IsAlive == true && _registered)
@@ -204,8 +241,15 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
         if (!sent)
         {
-            // Buffer to outbox for later replay
-            await _outbox.EnqueueAsync(deltaItems, ct);
+            if (_isLicenseValid)
+            {
+                // Buffer to outbox for later replay
+                await _outbox.EnqueueAsync(deltaItems, ct);
+            }
+            else
+            {
+                _logger.LogWarning("LunaLink License Warning: Offline buffering (outbox) is disabled in Freemium mode. Configure a valid license key from lunasoft.az to enable offline buffering.");
+            }
         }
     }
 
@@ -404,5 +448,115 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         // Process CPU usage approx (normalized by core count)
         var percent = (float)(cpuUsed.TotalMilliseconds / (elapsed.TotalMilliseconds * Environment.ProcessorCount)) * 100f;
         return Math.Clamp(percent, 0.1f, 100f); // 0.1 minimum to show some "life"
+    }
+
+    private static string GetMachineId()
+    {
+        try
+        {
+            var mac = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(nic => nic.OperationalStatus == OperationalStatus.Up && 
+                              nic.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                .Select(nic => nic.GetPhysicalAddress().ToString())
+                .FirstOrDefault(address => !string.IsNullOrEmpty(address));
+            
+            if (!string.IsNullOrEmpty(mac))
+                return mac;
+        }
+        catch { }
+        return Environment.MachineName;
+    }
+
+    private async Task LicenseValidationLoop(CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(_options.LicenseKey))
+        {
+            _isLicenseValid = false;
+            _logger.LogInformation("LunaLink License: No license key configured. Running in Freemium mode (limit: 50 tags, offline outbox disabled).");
+            return;
+        }
+
+        _logger.LogInformation("LunaLink License: License key configured. Starting periodic validation...");
+
+        while (!ct.IsCancellationRequested)
+        {
+            await ValidateLicenseWithServerAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            
+            // Re-validate every 12 hours
+            await Task.Delay(TimeSpan.FromHours(12), ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    private async Task ValidateLicenseWithServerAsync(CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(_options.LicenseKey))
+        {
+            _isLicenseValid = false;
+            return;
+        }
+
+        try
+        {
+            var serverUrl = _options.LicenseServerUrl ?? "https://lunasoft.az";
+            if (!serverUrl.EndsWith("/")) serverUrl += "/";
+            var url = serverUrl + "api/v2/licenses/validate-with-machine";
+
+            var requestBody = new
+            {
+                licenseKey = _options.LicenseKey,
+                productId = _options.LicenseProductId ?? "lunalink",
+                machineId = GetMachineId(),
+                machineName = _options.NodeName
+            };
+
+            var json = System.Text.Json.JsonSerializer.Serialize(requestBody);
+            using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+
+            var response = await _httpClient.PostAsync(url, content, ct);
+            if (response.IsSuccessStatusCode)
+            {
+                var responseString = await response.Content.ReadAsStringAsync(ct);
+                using var doc = System.Text.Json.JsonDocument.Parse(responseString);
+                var root = doc.RootElement;
+                
+                if (root.TryGetProperty("isValid", out var isValidProp) && isValidProp.GetBoolean())
+                {
+                    _isLicenseValid = true;
+                    _lastSuccessfulValidationTime = DateTimeOffset.UtcNow;
+                    _logger.LogInformation("LunaLink License: License key successfully validated. Unlimited features active.");
+                    return;
+                }
+                else
+                {
+                    string message = root.TryGetProperty("message", out var msgProp) ? msgProp.GetString() ?? "Invalid key" : "Invalid key";
+                    _isLicenseValid = false;
+                    _logger.LogWarning("LunaLink License: Key validation failed: {Message}. Running in Freemium mode.", message);
+                    return;
+                }
+            }
+            else
+            {
+                _logger.LogWarning("LunaLink License: Validation server returned status {Status}.", response.StatusCode);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "LunaLink License: Error contacting validation server at {Url}.", _options.LicenseServerUrl);
+        }
+
+        // Offline grace period check (7 days)
+        if (_lastSuccessfulValidationTime.HasValue)
+        {
+            var age = DateTimeOffset.UtcNow - _lastSuccessfulValidationTime.Value;
+            if (age.TotalDays <= 7)
+            {
+                _isLicenseValid = true;
+                _logger.LogInformation("LunaLink License: Server unreachable. Using cached validation (valid for another {RemainingDays:F1} days).", 7 - age.TotalDays);
+                return;
+            }
+        }
+
+        _isLicenseValid = false;
+        _logger.LogWarning("LunaLink License: Server unreachable and grace period expired. Running in Freemium mode.");
     }
 }
