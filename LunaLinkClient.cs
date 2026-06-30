@@ -483,6 +483,23 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             return;
         }
 
+        // Check if it's an offline signed RSA license key
+        if (LunaLinkLicenseVerifier.VerifyLicense(_options.LicenseKey, out var product, out var expiration))
+        {
+            if (expiration >= DateTime.UtcNow)
+            {
+                _isLicenseValid = true;
+                LogLicenseMessage($"LunaLink License: Offline RSA license verified successfully for '{product}'. Valid until: {expiration:yyyy-MM-dd}. Unlimited features active.");
+                return;
+            }
+            else
+            {
+                _isLicenseValid = false;
+                LogLicenseMessage($"LunaLink License: Offline RSA license for '{product}' expired on {expiration:yyyy-MM-dd}. Running in Freemium mode.", isWarning: true);
+                return;
+            }
+        }
+
         // Try to load cached license from disk on startup
         if (LoadLicenseCache())
         {
@@ -508,6 +525,17 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
     {
         if (string.IsNullOrWhiteSpace(_options.LicenseKey))
         {
+            _isLicenseValid = false;
+            return true;
+        }
+
+        if (LunaLinkLicenseVerifier.VerifyLicense(_options.LicenseKey, out var product, out var expiration))
+        {
+            if (expiration >= DateTime.UtcNow)
+            {
+                _isLicenseValid = true;
+                return true;
+            }
             _isLicenseValid = false;
             return true;
         }
