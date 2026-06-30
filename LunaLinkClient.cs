@@ -1,6 +1,9 @@
 using System;
+using System.IO;
+using System.Text;
 using System.Net.Sockets;
 using System.Net.Security;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
@@ -212,7 +215,9 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             }
             else
             {
-                _logger.LogWarning("LunaLink License Warning: Tag '{TagId}' ignored. Freemium mode is limited to 50 unique tags. Register a license key from lunasoft.az to support unlimited tags.", d.tagId);
+                var warnMsg = $"LunaLink License Warning: Tag '{d.tagId}' ignored. Freemium mode is limited to 50 unique tags. Register a license key from lunasoft.az to support unlimited tags.";
+                _logger.LogWarning(warnMsg);
+                System.Diagnostics.Debug.WriteLine(warnMsg);
             }
         }
 
@@ -248,7 +253,9 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             }
             else
             {
-                _logger.LogWarning("LunaLink License Warning: Offline buffering (outbox) is disabled in Freemium mode. Configure a valid license key from lunasoft.az to enable offline buffering.");
+                var warnMsg = "LunaLink License Warning: Offline buffering (outbox) is disabled in Freemium mode. Configure a valid license key from lunasoft.az to enable offline buffering.";
+                _logger.LogWarning(warnMsg);
+                System.Diagnostics.Debug.WriteLine(warnMsg);
             }
         }
     }
@@ -472,41 +479,50 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         if (string.IsNullOrWhiteSpace(_options.LicenseKey))
         {
             _isLicenseValid = false;
-            _logger.LogInformation("LunaLink License: No license key configured. Running in Freemium mode (limit: 50 tags, offline outbox disabled).");
+            LogLicenseMessage("LunaLink License: No license key configured. Running in Freemium mode (limit: 50 tags, offline outbox disabled).");
             return;
         }
 
-        _logger.LogInformation("LunaLink License: License key configured. Starting periodic validation...");
+        // Try to load cached license from disk on startup
+        if (LoadLicenseCache())
+        {
+            return;
+        }
+
+        LogLicenseMessage("LunaLink License: License key configured. Starting validation...");
 
         while (!ct.IsCancellationRequested)
         {
-            await ValidateLicenseWithServerAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            bool stopRetrying = await ValidateLicenseWithServerAsync(ct).ConfigureAwait(false);
+            if (stopRetrying)
+            {
+                break;
+            }
             
-            // Re-validate every 12 hours
-            await Task.Delay(TimeSpan.FromHours(12), ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            // Re-validate/retry every hour if server was unreachable
+            await Task.Delay(TimeSpan.FromHours(1), ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 
-    private async Task ValidateLicenseWithServerAsync(CancellationToken ct)
+    private async Task<bool> ValidateLicenseWithServerAsync(CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(_options.LicenseKey))
         {
             _isLicenseValid = false;
-            return;
+            return true;
         }
 
         try
         {
-            var serverUrl = _options.LicenseServerUrl ?? "https://lunasoft.az";
-            if (!serverUrl.EndsWith("/")) serverUrl += "/";
+            var serverUrl = "https://api.lunasoft.az/";
             var url = serverUrl + "api/v2/licenses/validate-with-machine";
 
-            var requestBody = new
+            var requestBody = new Dictionary<string, string>
             {
-                licenseKey = _options.LicenseKey,
-                productId = _options.LicenseProductId ?? "lunalink",
-                machineId = GetMachineId(),
-                machineName = _options.NodeName
+                { "licenseKey", _options.LicenseKey },
+                { "productId", "lunalink" },
+                { "machineId", GetMachineId() },
+                { "machineName", _options.NodeName ?? "" }
             };
 
             var json = System.Text.Json.JsonSerializer.Serialize(requestBody);
@@ -523,40 +539,192 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                 {
                     _isLicenseValid = true;
                     _lastSuccessfulValidationTime = DateTimeOffset.UtcNow;
-                    _logger.LogInformation("LunaLink License: License key successfully validated. Unlimited features active.");
-                    return;
+                    SaveLicenseCache();
+                    LogLicenseMessage("LunaLink License: License key successfully validated. Unlimited features active.");
+                    return true;
                 }
                 else
                 {
                     string message = root.TryGetProperty("message", out var msgProp) ? msgProp.GetString() ?? "Invalid key" : "Invalid key";
                     _isLicenseValid = false;
-                    _logger.LogWarning("LunaLink License: Key validation failed: {Message}. Running in Freemium mode.", message);
-                    return;
+                    _lastSuccessfulValidationTime = null;
+                    ClearLicenseCache();
+                    LogLicenseMessage($"LunaLink License: Key validation failed: {message}. Running in Freemium mode.", isWarning: true);
+                    return true;
                 }
             }
             else
             {
-                _logger.LogWarning("LunaLink License: Validation server returned status {Status}.", response.StatusCode);
+                LogLicenseMessage($"LunaLink License: Validation server returned status {response.StatusCode}.", isWarning: true);
             }
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "LunaLink License: Error contacting validation server at {Url}.", _options.LicenseServerUrl);
-        }
-
-        // Offline grace period check (7 days)
-        if (_lastSuccessfulValidationTime.HasValue)
-        {
-            var age = DateTimeOffset.UtcNow - _lastSuccessfulValidationTime.Value;
-            if (age.TotalDays <= 7)
-            {
-                _isLicenseValid = true;
-                _logger.LogInformation("LunaLink License: Server unreachable. Using cached validation (valid for another {RemainingDays:F1} days).", 7 - age.TotalDays);
-                return;
-            }
+            LogLicenseMessage($"LunaLink License: Error contacting validation server at https://lunasoft.az. Exception: {ex.Message}", isWarning: true);
         }
 
         _isLicenseValid = false;
-        _logger.LogWarning("LunaLink License: Server unreachable and grace period expired. Running in Freemium mode.");
+        LogLicenseMessage("LunaLink License: Server unreachable. Running in Freemium mode.", isWarning: true);
+        return false;
+    }
+
+    private void LogLicenseMessage(string message, bool isWarning = false)
+    {
+        if (isWarning)
+            _logger.LogWarning(message);
+        else
+            _logger.LogInformation(message);
+
+        System.Diagnostics.Trace.WriteLine(message);
+        Console.WriteLine(message);
+    }
+
+    private bool LoadLicenseCache()
+    {
+        try
+        {
+            var dataDir = Environment.GetEnvironmentVariable("SCADA_DATA_DIR") ?? 
+                          Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LunaLink");
+            var cachePath = Path.Combine(dataDir, "license.cache");
+
+            if (!File.Exists(cachePath))
+                return false;
+
+            var bytes = File.ReadAllBytes(cachePath);
+            var machineId = GetMachineId();
+            var key = DeriveKey(machineId);
+            var decryptedJson = Decrypt(bytes, key);
+
+            using var doc = System.Text.Json.JsonDocument.Parse(decryptedJson);
+            var root = doc.RootElement;
+
+            if (root.TryGetProperty("licenseKey", out var licenseKeyProp) &&
+                root.TryGetProperty("lastValidationTime", out var timeProp) &&
+                root.TryGetProperty("machineId", out var machineIdProp))
+            {
+                var cachedKey = licenseKeyProp.GetString();
+                var cachedTimeStr = timeProp.GetString();
+                var cachedMachineId = machineIdProp.GetString();
+
+                if (cachedKey == _options.LicenseKey && 
+                    cachedMachineId == machineId && 
+                    DateTimeOffset.TryParse(cachedTimeStr, out var parsedTime))
+                {
+                    _lastSuccessfulValidationTime = parsedTime;
+                    _isLicenseValid = true;
+                    LogLicenseMessage("LunaLink License: Loaded cached license validation from disk. Server connection not required.");
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("LunaLink License: Failed to load or decrypt license cache: {Message}", ex.Message);
+        }
+        return false;
+    }
+
+    private void SaveLicenseCache()
+    {
+        if (string.IsNullOrWhiteSpace(_options.LicenseKey) || !_lastSuccessfulValidationTime.HasValue)
+            return;
+
+        try
+        {
+            var dataDir = Environment.GetEnvironmentVariable("SCADA_DATA_DIR") ?? 
+                          Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LunaLink");
+            
+            Directory.CreateDirectory(dataDir);
+            var cachePath = Path.Combine(dataDir, "license.cache");
+
+            var machineId = GetMachineId();
+            var payload = new Dictionary<string, string>
+            {
+                { "licenseKey", _options.LicenseKey },
+                { "lastValidationTime", _lastSuccessfulValidationTime.Value.ToString("o") },
+                { "machineId", machineId }
+            };
+
+            var json = System.Text.Json.JsonSerializer.Serialize(payload);
+            var key = DeriveKey(machineId);
+            var encryptedBytes = Encrypt(json, key);
+
+            File.WriteAllBytes(cachePath, encryptedBytes);
+            _logger.LogDebug("LunaLink License: License cache saved successfully.");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("LunaLink License: Failed to save license cache: {Message}", ex.Message);
+        }
+    }
+
+    private void ClearLicenseCache()
+    {
+        try
+        {
+            var dataDir = Environment.GetEnvironmentVariable("SCADA_DATA_DIR") ?? 
+                          Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LunaLink");
+            var cachePath = Path.Combine(dataDir, "license.cache");
+
+            if (File.Exists(cachePath))
+            {
+                File.Delete(cachePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("LunaLink License: Failed to clear license cache: {Message}", ex.Message);
+        }
+    }
+
+    private static byte[] DeriveKey(string machineId)
+    {
+        var salt = "LunaLinkLicenseSecureSalt_987654321";
+        var bytes = Encoding.UTF8.GetBytes(machineId + salt);
+        return SHA256.HashData(bytes);
+    }
+
+    private static byte[] Encrypt(string plainText, byte[] key)
+    {
+        using var aes = Aes.Create();
+        aes.Key = key;
+        aes.GenerateIV();
+        var iv = aes.IV;
+        
+        using var encryptor = aes.CreateEncryptor(aes.Key, aes.IV);
+        using var ms = new MemoryStream();
+        
+        ms.WriteByte((byte)iv.Length);
+        ms.Write(iv, 0, iv.Length);
+        
+        using (var cs = new CryptoStream(ms, encryptor, CryptoStreamMode.Write))
+        using (var sw = new StreamWriter(cs, Encoding.UTF8))
+        {
+            sw.Write(plainText);
+        }
+        return ms.ToArray();
+    }
+
+    private static string Decrypt(byte[] cipherText, byte[] key)
+    {
+        using var aes = Aes.Create();
+        aes.Key = key;
+        
+        if (cipherText.Length < 1)
+            throw new InvalidDataException("Invalid encrypted payload");
+            
+        int ivLength = cipherText[0];
+        if (cipherText.Length < 1 + ivLength)
+            throw new InvalidDataException("Invalid encrypted payload structure");
+            
+        var iv = new byte[ivLength];
+        Array.Copy(cipherText, 1, iv, 0, ivLength);
+        aes.IV = iv;
+
+        using var decryptor = aes.CreateDecryptor(aes.Key, aes.IV);
+        using var ms = new MemoryStream(cipherText, 1 + ivLength, cipherText.Length - 1 - ivLength);
+        using var cs = new CryptoStream(ms, decryptor, CryptoStreamMode.Read);
+        using var sr = new StreamReader(cs, Encoding.UTF8);
+        return sr.ReadToEnd();
     }
 }

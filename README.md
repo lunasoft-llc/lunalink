@@ -37,6 +37,9 @@ Configure LunaLink settings under the `"LunaLink"` configuration section:
     "UseTls": false,
     "AuthToken": "your-super-secret-token",
     
+    // Licensing settings (Node/Client Mode)
+    "LicenseKey": "LUNA-XXXX-XXXX-XXXX-XXXX", // From lunasoft.az
+
     // Server-only settings (Master Mode)
     "CertificatePath": "certs/server.pfx",
     "CertificatePassword": "secret_password",
@@ -53,6 +56,24 @@ Configure LunaLink settings under the `"LunaLink"` configuration section:
   }
 }
 ```
+
+---
+
+## Licensing & Hybrid Freemium Model
+
+LunaLink runs on a hybrid licensing model:
+- **Freemium Mode (Default)**: Enabled when `LicenseKey` is empty, invalid, or expired.
+  - **Tag Limits**: Limited to a maximum of **50 unique tag IDs** per client lifetime. Additional tags are ignored.
+  - **Offline Buffering**: SQLite outbox buffering is **disabled** (deltas are dropped on disconnection instead of queued).
+- **Licensed Mode**: Unlocked with a valid license key (Trial, Standard, Premium, Enterprise).
+  - **Unlimited Tags**: Removes the 50 tag limit completely.
+  - **Offline Resilience**: Enables the SQLite outbox pattern, queuing and replaying tag deltas upon reconnection.
+
+### Getting a License Key
+Registered users on the [lunasoft.az](https://lunasoft.az) website can easily obtain a **Free 14-day Trial Key** directly from their user dashboard. Log in, click "Lisenziya Satın Al" (Buy License), navigate to the "Pulsuz Sınaq Versiyası" (Free Trial) tab, select `lunalink`, and click "Sınaq Açarı Yarat".
+
+### Offline Validation & Grace Period
+The client validates the key with `lunasoft.az` periodically (every **12 hours**) and caches the state. If the licensing server is unreachable due to internet connection issues, the library allows a **7-day grace period** using the last validated state before falling back to Freemium mode.
 
 ---
 
