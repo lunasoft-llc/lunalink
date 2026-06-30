@@ -271,10 +271,14 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     {
                         try
                         {
-                            _logger.LogInformation("LunaLink Client: Requesting initial snapshot...");
-                            var (snapReqPayload, snapReqFlags) = LunaLinkSerializer.Serialize(new SnapshotReqMessage { TagIds = null });
-                            var snapReqFrame = _connection.BuildFrame(LunaLinkMessageType.SnapshotReq, snapReqPayload, snapReqFlags);
-                            await _connection.SendAsync(snapReqFrame, ct);
+                            var conn = _connection;
+                            if (conn != null)
+                            {
+                                _logger.LogInformation("LunaLink Client: Requesting initial snapshot...");
+                                var (snapReqPayload, snapReqFlags) = LunaLinkSerializer.Serialize(new SnapshotReqMessage { TagIds = null });
+                                var snapReqFrame = conn.BuildFrame(LunaLinkMessageType.SnapshotReq, snapReqPayload, snapReqFlags);
+                                await conn.SendAsync(snapReqFrame, ct);
+                            }
                         }
                         catch (Exception ex)
                         {
@@ -287,14 +291,18 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     {
                         try
                         {
-                            var snapshot = await _callback.GetSnapshotAsync(null, ct);
-                            if (snapshot.Count > 0)
+                            var conn = _connection;
+                            if (conn != null)
                             {
-                                _logger.LogInformation("LunaLink Client: Subscribing to {Count} local tags on Master...", snapshot.Count);
-                                var byteIds = snapshot.Select(t => LunaLinkSerializer.GuidToBytes(t.TagId)).ToArray();
-                                var (subPayload, subFlags) = LunaLinkSerializer.Serialize(new SubscribeMessage { TagIds = byteIds });
-                                var subFrame = _connection.BuildFrame(LunaLinkMessageType.Subscribe, subPayload, subFlags);
-                                await _connection.SendAsync(subFrame, ct);
+                                var snapshot = await _callback.GetSnapshotAsync(null, ct);
+                                if (snapshot.Count > 0)
+                                {
+                                    _logger.LogInformation("LunaLink Client: Subscribing to {Count} local tags on Master...", snapshot.Count);
+                                    var byteIds = snapshot.Select(t => LunaLinkSerializer.GuidToBytes(t.TagId)).ToArray();
+                                    var (subPayload, subFlags) = LunaLinkSerializer.Serialize(new SubscribeMessage { TagIds = byteIds });
+                                    var subFrame = conn.BuildFrame(LunaLinkMessageType.Subscribe, subPayload, subFlags);
+                                    await conn.SendAsync(subFrame, ct);
+                                }
                             }
                         }
                         catch (Exception ex)

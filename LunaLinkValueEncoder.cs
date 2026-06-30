@@ -45,8 +45,8 @@ public static class LunaLinkValueEncoder
             LunaLinkDataType.Float32 => EncodeFloat(Convert.ToSingle(value)),
             LunaLinkDataType.Float64 => EncodeDouble(Convert.ToDouble(value)),
             LunaLinkDataType.String or LunaLinkDataType.Enum or LunaLinkDataType.Json
-                => Encoding.UTF8.GetBytes(value.ToString() ?? ""),
-            _ => Encoding.UTF8.GetBytes(value.ToString() ?? "")
+                => Encoding.UTF8.GetBytes(value!.ToString() ?? ""),
+            _ => Encoding.UTF8.GetBytes(value!.ToString() ?? "")
         };
     }
 
