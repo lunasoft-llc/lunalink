@@ -17,6 +17,11 @@ public sealed class LunaLinkOptions
     public string? AuthToken { get; set; }
     public bool ClientCertificateRequired { get; set; } = false;
 
+    // Licensing Options
+    public string? LicenseKey { get; set; }
+    public string? LicenseServerUrl { get; set; } = "https://lunasoft.az";
+    public string? LicenseProductId { get; set; } = "lunalink";
+
     // Server (Master mode) options
     public string? CertificatePath { get; set; }
     public string? CertificatePassword { get; set; }
