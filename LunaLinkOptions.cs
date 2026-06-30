@@ -39,9 +39,9 @@ public sealed class LunaLinkOptions
     public void LoadCertificates()
     {
         if (!string.IsNullOrEmpty(CertificatePath))
-            Certificate = new X509Certificate2(CertificatePath, CertificatePassword);
+            Certificate = X509CertificateLoader.LoadPkcs12FromFile(CertificatePath, CertificatePassword);
 
         if (!string.IsNullOrEmpty(ClientCertificatePath))
-            ClientCertificate = new X509Certificate2(ClientCertificatePath, ClientCertificatePassword);
+            ClientCertificate = X509CertificateLoader.LoadPkcs12FromFile(ClientCertificatePath, ClientCertificatePassword);
     }
 }
