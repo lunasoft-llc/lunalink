@@ -1,0 +1,282 @@
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Collections.Generic;
+using System.Linq;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace LunaLink;
+
+/// <summary>
+/// LunaLink Master Server: listens on TCP port 7777 for incoming Node connections.
+/// Runs as a BackgroundService.
+/// </summary>
+public sealed class LunaLinkServer : BackgroundService
+{
+    private readonly ILogger<LunaLinkServer> _logger;
+    private readonly LunaLinkOptions _options;
+    private readonly LunaLinkNodeTracker _nodeTracker;
+    private readonly ILunaLinkServerCallback _callback;
+    private TcpListener? _listener;
+
+    public LunaLinkServer(
+        ILogger<LunaLinkServer> logger,
+        IOptions<LunaLinkOptions> options,
+        LunaLinkNodeTracker nodeTracker,
+        ILunaLinkServerCallback callback)
+    {
+        _logger = logger;
+        _options = options.Value;
+        _nodeTracker = nodeTracker;
+        _callback = callback;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        _listener = new TcpListener(IPAddress.Any, _options.Port);
+        _listener.Start();
+        _logger.LogInformation("LunaLink Server listening on port {Port}", _options.Port);
+
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                var tcpClient = await _listener.AcceptTcpClientAsync(stoppingToken);
+                _ = Task.Run(() => HandleClientAsync(tcpClient, stoppingToken), stoppingToken);
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            _listener.Stop();
+            _logger.LogInformation("LunaLink Server stopped.");
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient tcpClient, CancellationToken ct)
+    {
+        var remote = tcpClient.Client.RemoteEndPoint?.ToString() ?? "unknown";
+        _logger.LogInformation("LunaLink: Incoming connection from {Remote}", remote);
+
+        Stream stream = tcpClient.GetStream();
+
+        // TLS upgrade (optional)
+        if (_options.Certificate != null)
+        {
+            var sslStream = new SslStream(stream, false, ValidateClientCertificate);
+            await sslStream.AuthenticateAsServerAsync(
+                new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = _options.Certificate,
+                    ClientCertificateRequired = _options.ClientCertificateRequired,
+                    EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls13
+                }, ct);
+            stream = sslStream;
+        }
+
+        var conn = new LunaLinkConnection(stream, remote, _logger);
+        conn.FrameReceived += frame => OnFrameReceived(conn, frame, ct);
+        conn.Disconnected += () => OnNodeDisconnected(conn);
+        conn.Start();
+
+        // Keep alive until connection drops
+        try
+        {
+            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+        finally
+        {
+            await conn.DisposeAsync();
+        }
+    }
+
+    private async Task OnFrameReceived(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)
+    {
+        try
+        {
+            switch (frame.MessageType)
+            {
+                case LunaLinkMessageType.Hello:
+                    await HandleHello(conn, frame, ct);
+                    break;
+
+                case LunaLinkMessageType.TagDelta:
+                    await HandleTagDelta(conn, frame);
+                    break;
+
+                case LunaLinkMessageType.Heartbeat:
+                    await HandleHeartbeat(conn, frame, ct);
+                    break;
+
+                case LunaLinkMessageType.SnapshotReq:
+                    await HandleSnapshotReq(conn, frame, ct);
+                    break;
+
+                case LunaLinkMessageType.Subscribe:
+                    await HandleSubscribe(conn, frame);
+                    break;
+
+                case LunaLinkMessageType.TagWriteAck:
+                    var writeAck = LunaLinkSerializer.Deserialize<TagWriteAckMessage>(frame.Payload, frame.Flags);
+                    _logger.LogDebug("LunaLink: Write ack seq={Seq} success={Ok}", writeAck.SeqRef, writeAck.Success);
+                    break;
+
+                case LunaLinkMessageType.Ping:
+                    await HandlePing(conn, frame, ct);
+                    break;
+
+                default:
+                    _logger.LogWarning("LunaLink [{Remote}]: Unknown message type {Type}", conn.RemoteEndpoint, frame.MessageType);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "LunaLink [{Remote}]: Error processing {Type}", conn.RemoteEndpoint, frame.MessageType);
+        }
+    }
+
+    private async Task HandleSubscribe(LunaLinkConnection conn, LunaLinkFrame frame)
+    {
+        if (conn.NodeId == null) return;
+        var sub = LunaLinkSerializer.Deserialize<SubscribeMessage>(frame.Payload, frame.Flags);
+        var tagGuids = sub.TagIds.Select(LunaLinkSerializer.BytesToGuid);
+        _nodeTracker.RegisterSubscriptions(conn.NodeId, tagGuids);
+        await Task.CompletedTask;
+    }
+
+    private async Task HandleHello(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)
+    {
+        var hello = LunaLinkSerializer.Deserialize<HelloMessage>(frame.Payload, frame.Flags);
+        _logger.LogInformation("LunaLink: Node '{Name}' ({NodeId}) connected", hello.NodeName, hello.NodeId);
+
+        // Validate Token if configured on server
+        if (!string.IsNullOrEmpty(_options.AuthToken) && hello.AuthToken != _options.AuthToken)
+        {
+            _logger.LogWarning("LunaLink: Connection from node '{Name}' rejected due to invalid authentication token.", hello.NodeName);
+            var (errPayload, errFlags) = LunaLinkSerializer.Serialize(new HelloAckMessage
+            {
+                Accepted = false,
+                RejectReason = "Invalid authentication token."
+            });
+            await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.HelloAck, errPayload, errFlags), ct);
+            return;
+        }
+
+        conn.NodeId = hello.NodeId;
+        _nodeTracker.RegisterConnection(hello.NodeId, conn);
+
+        // Notify callback (for DB upsert, heartbeat update, etc.)
+        try
+        {
+            await _callback.OnNodeHelloAsync(hello.NodeId, hello.NodeName, conn.RemoteEndpoint, ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "LunaLink Server callback error on Node Hello: {NodeId}", hello.NodeId);
+        }
+
+        var (payload, flags) = LunaLinkSerializer.Serialize(new HelloAckMessage
+        {
+            AssignedNodeId = hello.NodeId,
+            ServerTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            HeartbeatIntervalSeconds = 5,
+            Accepted = true
+        });
+
+        await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.HelloAck, payload, flags), ct);
+    }
+
+    private async Task HandleTagDelta(LunaLinkConnection conn, LunaLinkFrame frame)
+    {
+        var msg = LunaLinkSerializer.Deserialize<TagDeltaMessage>(frame.Payload, frame.Flags);
+
+        foreach (var delta in msg.Deltas)
+        {
+            var tagId = LunaLinkSerializer.BytesToGuid(delta.TagId);
+            var quality = (LunaLinkQuality)delta.Quality;
+            var timestamp = DateTimeOffset.FromUnixTimeMilliseconds(delta.TimestampMs);
+            var value = LunaLinkValueEncoder.Decode(delta.ValueBytes, (LunaLinkDataType)delta.DataType);
+
+            await _callback.ProcessDataPointAsync(tagId, value, quality, timestamp, (LunaLinkDataType)delta.DataType);
+        }
+    }
+
+    private async Task HandleHeartbeat(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)
+    {
+        var hb = LunaLinkSerializer.Deserialize<HeartbeatMessage>(frame.Payload, frame.Flags);
+        _nodeTracker.UpdateHeartbeat(conn.NodeId ?? "", hb);
+
+        // Notify callback about heartbeat update in database
+        try
+        {
+            await _callback.OnNodeHelloAsync(conn.NodeId ?? "", "", conn.RemoteEndpoint, ct);
+        }
+        catch { }
+
+        var (payload, flags) = LunaLinkSerializer.Serialize(new HeartbeatAckMessage
+        {
+            ServerTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        });
+        await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.HeartbeatAck, payload, flags), ct);
+    }
+
+    private async Task HandleSnapshotReq(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)
+    {
+        var req = LunaLinkSerializer.Deserialize<SnapshotReqMessage>(frame.Payload, frame.Flags);
+
+        // Build snapshot from TagEngine cache via Callback
+        var tagIds = req.TagIds?.Select(LunaLinkSerializer.BytesToGuid);
+        var snapshot = await _callback.GetSnapshotAsync(tagIds, ct);
+
+        var deltas = snapshot.Select(entry => new TagDeltaItem
+        {
+            TagId = LunaLinkSerializer.GuidToBytes(entry.TagId),
+            ValueBytes = LunaLinkValueEncoder.Encode(entry.Value, entry.DataType),
+            Quality = (byte)entry.Quality,
+            TimestampMs = entry.Timestamp.ToUnixTimeMilliseconds(),
+            DataType = (byte)entry.DataType
+        }).ToArray();
+
+        var (payload, flags) = LunaLinkSerializer.Serialize(new SnapshotRespMessage
+        {
+            Tags = deltas,
+            ServerTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        });
+
+        await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.SnapshotResp, payload, flags), ct);
+    }
+
+    private async Task HandlePing(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)
+    {
+        var ping = LunaLinkSerializer.Deserialize<PingMessage>(frame.Payload, frame.Flags);
+        var (payload, flags) = LunaLinkSerializer.Serialize(new PongMessage
+        {
+            EchoTimestampMs = ping.TimestampMs,
+            ServerTimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        });
+        await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.Pong, payload, flags), ct);
+    }
+
+    private void OnNodeDisconnected(LunaLinkConnection conn)
+    {
+        if (conn.NodeId != null)
+        {
+            _nodeTracker.RemoveConnection(conn.NodeId);
+            _logger.LogWarning("LunaLink: Node '{NodeId}' disconnected.", conn.NodeId);
+        }
+    }
+
+    private bool ValidateClientCertificate(object sender, X509Certificate? cert, X509Chain? chain, SslPolicyErrors errors)
+    {
+        if (!_options.ClientCertificateRequired) return true;
+        return errors == SslPolicyErrors.None && cert != null;
+    }
+}
