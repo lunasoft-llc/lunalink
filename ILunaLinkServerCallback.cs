@@ -1,0 +1,13 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace LunaLink;
+
+public interface ILunaLinkServerCallback
+{
+    Task OnNodeHelloAsync(string nodeId, string nodeName, string remoteEndpoint, CancellationToken ct);
+    Task ProcessDataPointAsync(Guid tagId, object? value, LunaLinkQuality quality, DateTimeOffset timestamp, LunaLinkDataType dataType);
+    Task<List<LunaLinkTagSnapshot>> GetSnapshotAsync(IEnumerable<Guid>? tagIds, CancellationToken ct);
+}
