@@ -19,8 +19,6 @@ public sealed class LunaLinkOptions
 
     // Licensing Options
     public string? LicenseKey { get; set; }
-    public string? LicenseServerUrl { get; set; } = "https://lunasoft.az";
-    public string? LicenseProductId { get; set; } = "lunalink";
 
     // Server (Master mode) options
     public string? CertificatePath { get; set; }
