@@ -41,6 +41,7 @@ public sealed class TagDeltaItem
     [Key(2)] public byte Quality { get; set; }        // LunaLinkQuality enum value
     [Key(3)] public long TimestampMs { get; set; }
     [Key(4)] public byte DataType { get; set; }       // LunaLinkDataType enum value
+    [Key(5)] public string? TagName { get; set; }
 }
 
 // ── TAG_WRITE_CMD (Master → Node) ─────────────────────────────────────
@@ -51,6 +52,7 @@ public sealed class TagWriteCmdMessage
     [Key(1)] public byte[] TagId { get; set; } = [];
     [Key(2)] public byte[] ValueBytes { get; set; } = [];
     [Key(3)] public byte DataType { get; set; }
+    [Key(4)] public string? TagName { get; set; }
 }
 
 // ── TAG_WRITE_ACK (Node → Master) ─────────────────────────────────────
