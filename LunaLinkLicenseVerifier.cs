@@ -7,15 +7,14 @@ namespace LunaLink;
 
 internal static class LunaLinkLicenseVerifier
 {
-    private const string RsaPublicKeyPem = @"-----BEGIN PUBLIC KEY-----
-MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0P99Fz7V848285AbMzIv
-cOyqNGN241e9Zy3MvFnjn7RdyAZ9I2sD5BPNCPPEf3K9hYzdW1/6CeRuu6SQjS0h
-y6suwR3DQc5C0/HtijCJdL6ZSebtJI3Rb99NSn223RQP2zNE7wk6KyyuVqVzjnTZ
-xS1fcYQAR6oJBUQtPx3AWTA9F3yBBlpipcS6RDABZI4VTLaTqa/+S6FdEPgJSXYM
-TF+mFmu/HqpCFl/wRhb295ViJ9h9f+uVCWk245fWvR0saKc1k0H/DABpeENq6c+p
-xUtfW05d8qH/CQat9M28mMbyZc7LZ4j5ljmDLl1f2TIlBP6EM8hkLUORH7go4ZyV
-iQIDAQAB
------END PUBLIC KEY-----";
+    private const string RsaPublicKeyPem = @"-----BEGIN RSA PUBLIC KEY-----
+MIIBCgKCAQEAn36Vhk0QawYuywlMrVuALqKCmhmPF75Ggodd5KVWRsoNSEX4ei93
+JhxU1bZcZO7olFRVXX4sG/ffD+OiUcsi2zpdxNyrOdAx3gLGvSRcSuvO7p6Cw12s
+phPJucCx5TPbA5I4q7NUiiPGp8Wirm1l55kf5+GGo9CxANn03HkMrABlawoTFLjW
+2CHpoHaqqEoVJsrpf5e3xXEWDRqE45I0b0yTGRNRdXxYxNDBqZaFOGiqwNNkBsxj
+Z7qVtTrh9B5/dRl2QCt9vK3+DgnZG6U4skABQXFNUsIHcCJ3ysNAwczpJWn6NvZ
+24wbB7LzCQEACSv5NzR3LCy8E06gYbxWEQIDAQAB
+-----END RSA PUBLIC KEY-----";
 
     public static bool VerifyLicense(string? licenseKey, out string product, out DateTime expiration)
     {
