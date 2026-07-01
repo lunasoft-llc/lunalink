@@ -205,7 +205,7 @@ public sealed class LunaLinkServer : BackgroundService
             var timestamp = DateTimeOffset.FromUnixTimeMilliseconds(delta.TimestampMs);
             var value = LunaLinkValueEncoder.Decode(delta.ValueBytes, (LunaLinkDataType)delta.DataType);
 
-            await _callback.ProcessDataPointAsync(tagId, value, quality, timestamp, (LunaLinkDataType)delta.DataType);
+            await _callback.ProcessDataPointAsync(tagId, delta.TagName, value, quality, timestamp, (LunaLinkDataType)delta.DataType);
         }
     }
 

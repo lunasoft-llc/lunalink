@@ -185,7 +185,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         }
     }
 
-    public async Task SendTagDeltaAsync(IEnumerable<(Guid tagId, object? value, LunaLinkQuality quality, DateTimeOffset timestamp, LunaLinkDataType dataType)> deltas, CancellationToken ct = default)
+    public async Task SendTagDeltaAsync(IEnumerable<(Guid tagId, string? tagName, object? value, LunaLinkQuality quality, DateTimeOffset timestamp, LunaLinkDataType dataType)> deltas, CancellationToken ct = default)
     {
         var allowedDeltas = new List<TagDeltaItem>();
         foreach (var d in deltas)
@@ -195,6 +195,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                 allowedDeltas.Add(new TagDeltaItem
                 {
                     TagId = LunaLinkSerializer.GuidToBytes(d.tagId),
+                    TagName = d.tagName,
                     ValueBytes = LunaLinkValueEncoder.Encode(d.value, d.dataType),
                     Quality = (byte)d.quality,
                     TimestampMs = d.timestamp.ToUnixTimeMilliseconds(),
@@ -207,6 +208,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                 allowedDeltas.Add(new TagDeltaItem
                 {
                     TagId = LunaLinkSerializer.GuidToBytes(d.tagId),
+                    TagName = d.tagName,
                     ValueBytes = LunaLinkValueEncoder.Encode(d.value, d.dataType),
                     Quality = (byte)d.quality,
                     TimestampMs = d.timestamp.ToUnixTimeMilliseconds(),
@@ -385,7 +387,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                 {
                     var tagId = LunaLinkSerializer.BytesToGuid(tag.TagId);
                     var value = LunaLinkValueEncoder.Decode(tag.ValueBytes, (LunaLinkDataType)tag.DataType);
-                    await _callback.ProcessDataPointAsync(tagId, value, (LunaLinkQuality)tag.Quality,
+                    await _callback.ProcessDataPointAsync(tagId, tag.TagName, value, (LunaLinkQuality)tag.Quality,
                         DateTimeOffset.FromUnixTimeMilliseconds(tag.TimestampMs), (LunaLinkDataType)tag.DataType);
                 }
                 break;
@@ -408,7 +410,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
         _logger.LogInformation("LunaLink Client: Routing write command for tag {TagId}...", tagId);
 
-        bool success = await _callback.WriteTagAsync(tagId, value, ct);
+        bool success = await _callback.WriteTagAsync(tagId, cmd.TagName, value, ct);
         string? error = success ? null : "Write failed at connector or tag not found.";
 
         // Respond with ACK

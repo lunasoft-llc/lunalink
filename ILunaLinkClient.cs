@@ -8,5 +8,5 @@ namespace LunaLink;
 public interface ILunaLinkClient
 {
     bool IsConnected { get; }
-    Task SendTagDeltaAsync(IEnumerable<(Guid tagId, object? value, LunaLinkQuality quality, DateTimeOffset timestamp, LunaLinkDataType dataType)> deltas, CancellationToken ct = default);
+    Task SendTagDeltaAsync(IEnumerable<(Guid tagId, string? tagName, object? value, LunaLinkQuality quality, DateTimeOffset timestamp, LunaLinkDataType dataType)> deltas, CancellationToken ct = default);
 }
