@@ -2,12 +2,12 @@
 <package>
   <metadata>
     <id>LunaLink</id>
-    <version>1.0.21</version>
+    <version>1.0.24</version>
     <authors>LunaSoft</authors>
     <owners>LunaSoft</owners>
     <description>LunaLink node-to-master communication and data synchronization library.</description>
     <readme>README.md</readme>
-    <license type="expression">MIT</license>
+    <license type="file">LICENSE.txt</license>
     <dependencies>
       <group targetFramework="net10.0">
         <dependency id="MessagePack" version="3.1.7" />
@@ -20,5 +20,6 @@
   <files>
     <file src="bin\Release\net10.0\obfuscated\LunaLink.dll" target="lib\net10.0\LunaLink.dll" />
     <file src="README.md" target="README.md" />
+    <file src="LICENSE.txt" target="LICENSE.txt" />
   </files>
 </package>
