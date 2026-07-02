@@ -1,5 +1,5 @@
 LUNALINK PROPRIETARY LICENSE
-Copyright (c) 2026 Sarvin Aliyev (Lunasoft LLC)
+Copyright (c) 2026 Sarvin Aliyev (lunasoft.az)
 All rights reserved.
 
 1. USAGE: You may use this package "as-is" in personal or commercial projects.
