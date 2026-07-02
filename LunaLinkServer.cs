@@ -125,7 +125,9 @@ public sealed class LunaLinkServer : BackgroundService
 
                 case LunaLinkMessageType.TagWriteAck:
                     var writeAck = LunaLinkSerializer.Deserialize<TagWriteAckMessage>(frame.Payload, frame.Flags);
-                    _logger.LogDebug("LunaLink: Write ack seq={Seq} success={Ok}", writeAck.SeqRef, writeAck.Success);
+                    _logger.LogDebug("LunaLink: Write ack seq={Seq} success={Ok} error={Err}",
+                        writeAck.SeqRef, writeAck.Success, writeAck.ErrorMessage);
+                    _nodeTracker.ResolveWriteAck(writeAck);
                     break;
 
                 case LunaLinkMessageType.Ping:

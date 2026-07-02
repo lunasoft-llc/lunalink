@@ -66,20 +66,58 @@ public sealed class LunaLinkNodeTracker
     public NodeState? GetNode(string nodeId)
         => _nodes.TryGetValue(nodeId, out var s) ? s : null;
 
+    private readonly ConcurrentDictionary<uint, TaskCompletionSource<bool>> _pendingWrites = new();
+
     /// <summary>
-    /// Sends a write command to a specific node.
+    /// Sends a write command to a specific node and waits for the write acknowledgement.
+    /// Returns true if the node confirmed success, false if it rejected the write.
     /// </summary>
-    public async Task SendWriteCommandAsync(string nodeId, TagWriteCmdMessage cmd, CancellationToken ct = default)
+    public async Task<bool> SendWriteCommandAsync(string nodeId, TagWriteCmdMessage cmd, CancellationToken ct = default)
     {
         if (!_nodes.TryGetValue(nodeId, out var state) || !state.Connection.IsAlive)
         {
             _logger.LogWarning("LunaLinkNodeTracker: Cannot send write to node '{NodeId}' — not connected.", nodeId);
-            return;
+            return false;
         }
 
-        var (payload, flags) = LunaLinkSerializer.Serialize(cmd);
-        var frame = state.Connection.BuildFrame(LunaLinkMessageType.TagWriteCmd, payload, flags);
-        await state.Connection.SendAsync(frame, ct);
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingWrites[cmd.SeqRef] = tcs;
+
+        try
+        {
+            var (payload, flags) = LunaLinkSerializer.Serialize(cmd);
+            var frame = state.Connection.BuildFrame(LunaLinkMessageType.TagWriteCmd, payload, flags);
+            await state.Connection.SendAsync(frame, ct);
+
+            // Wait up to 5 seconds for the ack
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+            var registration = timeoutCts.Token.Register(() => tcs.TrySetResult(false));
+            try
+            {
+                return await tcs.Task;
+            }
+            finally
+            {
+                registration.Dispose();
+            }
+        }
+        finally
+        {
+            _pendingWrites.TryRemove(cmd.SeqRef, out _);
+        }
+    }
+
+    /// <summary>
+    /// Called by LunaLinkServer when a TagWriteAck frame arrives from a node.
+    /// Resolves the pending TaskCompletionSource for the matching SeqRef.
+    /// </summary>
+    public void ResolveWriteAck(TagWriteAckMessage ack)
+    {
+        if (_pendingWrites.TryGetValue(ack.SeqRef, out var tcs))
+        {
+            tcs.TrySetResult(ack.Success);
+        }
     }
 
     /// <summary>
