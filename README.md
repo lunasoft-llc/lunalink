@@ -208,12 +208,12 @@ public class MyService
 | **MessagePack Serialization** | Compact binary encoding — far more efficient than JSON or XML |
 | **LZ4 Compression** | Auto-compressed when payload exceeds 256 bytes; ideal for low-bandwidth links |
 | **TLS 1.3 Encryption** | Optional, with mutual TLS (mTLS) and X.509 certificate support |
-| **Offline Outbox** | SQLite-backed queue on edge nodes; deltas buffered during disconnection, replayed on reconnect in order |
+| **Durable Outbox** | Every accepted delta is written to SQLite before network transmission, then deleted only after Master acknowledgement |
 | **Subscription Filtering** | Nodes subscribe to specific tags; master only forwards relevant updates, reducing bandwidth |
 | **Snapshot Sync** | On connect, nodes request full state snapshot to prevent data divergence after reconnection |
 | **Remote Write** | Master can write tag values to remote nodes (PLC register writes, actuator commands, etc.) |
 | **Heartbeat & Health** | 5-second heartbeat with CPU, memory, and device-count telemetry for node health monitoring |
-| **Reliable Delivery** | Optional ACK-based delivery confirmation with 3-second timeout and automatic retry |
+| **Reliable Delivery** | Per-node monotonic sequence, application-level ACK, idempotent duplicate handling, ordered replay, and exponential-backoff retry |
 | **Hosted Services** | Integrates as `BackgroundService` — zero boilerplate for hosting in ASP.NET Core or console apps |
 | **License Enforcement** | Freemium model with local RSA-signed key verification and periodic online validation |
 
@@ -285,6 +285,10 @@ public class MyService
     "NodeId": "50e41793-181a-45c1-90a6-10499fa69b3f",
     "NodeName": "Edge-Node-01",
     "ReconnectDelaySeconds": 5,
+    "AckTimeoutSeconds": 5,
+    "MaxRetryDelaySeconds": 60,
+    "OutboxMaxBytes": 536870912,
+    "OutboxRetentionDays": 7,
     "CertificatePath": "certs/server.pfx",
     "CertificatePassword": "secret",
     "ClientCertificateRequired": false,
@@ -308,6 +312,10 @@ public class MyService
 | `NodeId` | `Guid.NewGuid()` | Client | Unique identifier for this node |
 | `NodeName` | `MachineName` | Client | Human-readable node name for identification |
 | `ReconnectDelaySeconds` | `5` | Client | Delay between reconnection attempts (seconds) |
+| `AckTimeoutSeconds` | `5` | Client | Maximum wait for the Master's application-level tag-delta acknowledgement |
+| `MaxRetryDelaySeconds` | `60` | Client | Upper bound for exponential retry backoff |
+| `OutboxMaxBytes` | `536870912` | Client | Maximum outbox database size; new batches are rejected when the limit is reached |
+| `OutboxRetentionDays` | `7` | Client | Maximum pending-data age before expired records are moved to quarantine |
 | `CertificatePath` | `null` | Server | Path to server .pfx certificate for TLS |
 | `CertificatePassword` | `null` | Server | Password for the server certificate file |
 | `ClientCertificateRequired` | `false` | Server | Require client certificate (mTLS) |
@@ -381,6 +389,8 @@ Byte:   0        1        2        3        4    5    6    7        8        9  
 | `Pong` | `0x0D` | Both | [`PongMessage`](LunaLink/LunaLinkMessages.cs:121) | RTT measurement response with echo and server timestamps |
 | `Ack` | `0x0E` | Both | [`AckMessage`](LunaLink/LunaLinkMessages.cs:129) | Reliable delivery acknowledgement — confirms receipt of a specific sequence number |
 
+`TagDeltaAck` (`0x0F`, Master to Node) is the application-level acknowledgement for a tag-delta sequence. Its payload reports whether the batch was accepted, already processed as a duplicate, or rejected because a different sequence is expected.
+
 ### Connection Lifecycle (Detailed)
 
 ```
@@ -436,10 +446,12 @@ Node                                    Master
 
 #### Offline Outbox (Node)
 
-1. While connected, all tag deltas are sent directly to the Master.
-2. On disconnection, [`LunaLinkOutbox`](LunaLink/LunaLinkOutbox.cs) begins buffering deltas into a local SQLite database (`%LOCALAPPDATA%/LunaLink/outbox.db`).
-3. On reconnection, the outbox is replayed in chronological order before new data is streamed.
-4. The outbox is automatically cleared after successful replay.
+1. Every accepted tag-delta batch is committed to [`LunaLinkOutbox`](LunaLink/LunaLinkOutbox.cs) before it is eligible for network transmission.
+2. The outbox assigns a persistent, monotonically increasing sequence number for the node.
+3. The client sends one sequence batch at a time and waits for `TagDeltaAck`; missing acknowledgements are retried with exponential backoff.
+4. After reconnect, pending batches are replayed in sequence order; timestamps remain intact inside each batch.
+5. The Master persists the last processed sequence per node, accepts duplicates idempotently, and rejects sequence gaps with the expected sequence number.
+6. A batch is removed only after an accepted application acknowledgement. Duplicate acknowledgements also safely complete a replayed batch.
 
 ---
 
@@ -511,13 +523,16 @@ Node                                    Master
 
 ### Offline Outbox
 
-The [`LunaLinkOutbox`](LunaLink/LunaLinkOutbox.cs) is automatically initialized when the Node starts. It stores tag deltas in a local SQLite database when the connection to the Master is lost.
+The [`LunaLinkOutbox`](LunaLink/LunaLinkOutbox.cs) is automatically initialized when the Node starts. It is a disk-first delivery journal, not only a disconnected-state buffer.
 
 **Behavior:**
 - The outbox database is created at `%LOCALAPPDATA%/LunaLink/outbox.db` (or the path specified by the `SCADA_DATA_DIR` environment variable).
-- Deltas are stored in chronological order with a timestamp.
-- On reconnect, the outbox is replayed in order (up to 10,000 items per batch) before new data is streamed.
-- After successful replay, the replayed items are deleted from the outbox.
+- Each batch receives a persistent per-node sequence number and is replayed in sequence order after reconnect.
+- Rows are deleted only after the Master confirms successful processing with `TagDeltaAck`.
+- Missing acknowledgements use exponential backoff up to `MaxRetryDelaySeconds`.
+- The Master stores processed sequence state in `inbox.db`, ignores duplicate delivery, and reports sequence gaps through `LunaLinkNodeTracker` and `ILunaLinkServerCallback.OnSequenceGapAsync`.
+- `OutboxMaxBytes` rejects newest writes when the configured disk ceiling is reached; `OutboxRetentionDays` moves expired rows into the quarantine table.
+- SQLite integrity is checked at startup. A corrupt database is moved to the `quarantine` directory and a fresh outbox is created automatically.
 - The outbox is only available in the **Licensed** mode (see [Licensing](#licensing)).
 
 **Important:** Register `LunaLinkOutbox` as a singleton in your DI container so it persists across reconnection cycles.
