@@ -24,6 +24,7 @@ public sealed class LunaLinkServer : BackgroundService
     private readonly LunaLinkOptions _options;
     private readonly LunaLinkNodeTracker _nodeTracker;
     private readonly ILunaLinkServerCallback _callback;
+    private readonly LunaLinkInbox _inbox;
     private TcpListener? _listener;
 
     public LunaLinkServer(
@@ -36,10 +37,12 @@ public sealed class LunaLinkServer : BackgroundService
         _options = options.Value;
         _nodeTracker = nodeTracker;
         _callback = callback;
+        _inbox = new LunaLinkInbox(logger);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        await _inbox.InitializeAsync(stoppingToken);
         _listener = new TcpListener(IPAddress.Any, _options.Port);
         _listener.Start();
         _logger.LogInformation("LunaLink Server listening on port {Port}", _options.Port);
@@ -108,7 +111,7 @@ public sealed class LunaLinkServer : BackgroundService
                     break;
 
                 case LunaLinkMessageType.TagDelta:
-                    await HandleTagDelta(conn, frame);
+                    await HandleTagDelta(conn, frame, ct);
                     break;
 
                 case LunaLinkMessageType.Heartbeat:
@@ -196,9 +199,31 @@ public sealed class LunaLinkServer : BackgroundService
         await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.HelloAck, payload, flags), ct);
     }
 
-    private async Task HandleTagDelta(LunaLinkConnection conn, LunaLinkFrame frame)
+    private async Task HandleTagDelta(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)
     {
         var msg = LunaLinkSerializer.Deserialize<TagDeltaMessage>(frame.Payload, frame.Flags);
+
+        if (string.IsNullOrWhiteSpace(conn.NodeId) || msg.NodeSequence <= 0)
+        {
+            await SendDeltaAckAsync(conn, msg.NodeSequence, false, 1, false, "Node identity or sequence is invalid.", ct);
+            return;
+        }
+
+        var check = await _inbox.CheckAsync(conn.NodeId, msg.NodeSequence, ct);
+        if (check.Decision == InboxDecision.Duplicate)
+        {
+            await SendDeltaAckAsync(conn, msg.NodeSequence, true, check.ExpectedSequence, true, null, ct);
+            return;
+        }
+        if (check.Decision == InboxDecision.Gap)
+        {
+            _logger.LogError("LunaLink sequence gap for node {NodeId}: expected {Expected}, received {Received}",
+                conn.NodeId, check.ExpectedSequence, msg.NodeSequence);
+            _nodeTracker.RecordSequenceGap(conn.NodeId, check.ExpectedSequence, msg.NodeSequence);
+            await _callback.OnSequenceGapAsync(conn.NodeId, check.ExpectedSequence, msg.NodeSequence, ct);
+            await SendDeltaAckAsync(conn, msg.NodeSequence, false, check.ExpectedSequence, false, "Sequence gap detected.", ct);
+            return;
+        }
 
         foreach (var delta in msg.Deltas)
         {
@@ -209,6 +234,22 @@ public sealed class LunaLinkServer : BackgroundService
 
             await _callback.ProcessDataPointAsync(tagId, delta.TagName, value, quality, timestamp, (LunaLinkDataType)delta.DataType);
         }
+        await _inbox.CommitAsync(conn.NodeId, msg.NodeSequence, ct);
+        await SendDeltaAckAsync(conn, msg.NodeSequence, true, msg.NodeSequence + 1, false, null, ct);
+    }
+
+    private static async Task SendDeltaAckAsync(LunaLinkConnection conn, long sequence, bool accepted,
+        long expected, bool duplicate, string? error, CancellationToken ct)
+    {
+        var (payload, flags) = LunaLinkSerializer.Serialize(new TagDeltaAckMessage
+        {
+            NodeSequence = sequence,
+            Accepted = accepted,
+            ExpectedSequence = expected,
+            Duplicate = duplicate,
+            Error = error
+        });
+        await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.TagDeltaAck, payload, flags), ct);
     }
 
     private async Task HandleHeartbeat(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)

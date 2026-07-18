@@ -31,6 +31,17 @@ public sealed class TagDeltaMessage
 {
     [Key(0)] public TagDeltaItem[] Deltas { get; set; } = [];
     [Key(1)] public long BatchTimestampMs { get; set; }
+    [Key(2)] public long NodeSequence { get; set; }
+}
+
+[MessagePackObject]
+public sealed class TagDeltaAckMessage
+{
+    [Key(0)] public long NodeSequence { get; set; }
+    [Key(1)] public bool Accepted { get; set; }
+    [Key(2)] public long ExpectedSequence { get; set; }
+    [Key(3)] public bool Duplicate { get; set; }
+    [Key(4)] public string? Error { get; set; }
 }
 
 [MessagePackObject]

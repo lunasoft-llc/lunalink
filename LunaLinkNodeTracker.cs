@@ -66,6 +66,17 @@ public sealed class LunaLinkNodeTracker
     public NodeState? GetNode(string nodeId)
         => _nodes.TryGetValue(nodeId, out var s) ? s : null;
 
+    public void RecordSequenceGap(string nodeId, long expected, long received)
+    {
+        if (_nodes.TryGetValue(nodeId, out var state))
+            _nodes[nodeId] = state with
+            {
+                SequenceGapCount = state.SequenceGapCount + 1,
+                LastExpectedSequence = expected,
+                LastReceivedSequence = received
+            };
+    }
+
     private readonly ConcurrentDictionary<uint, TaskCompletionSource<bool>> _pendingWrites = new();
 
     /// <summary>
@@ -164,5 +175,8 @@ public record NodeState(
     float CpuPercent = 0,
     int ConnectedDeviceCount = 0,
     long AvailableMemoryBytes = 0,
-    ConcurrentDictionary<Guid, bool>? SubscribedTags = null
+    ConcurrentDictionary<Guid, bool>? SubscribedTags = null,
+    long SequenceGapCount = 0,
+    long? LastExpectedSequence = null,
+    long? LastReceivedSequence = null
 );

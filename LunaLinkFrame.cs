@@ -136,5 +136,6 @@ public enum LunaLinkMessageType : byte
     Error = 0x0B,
     Ping = 0x0C,
     Pong = 0x0D,
-    Ack = 0x0E
+    Ack = 0x0E,
+    TagDeltaAck = 0x0F
 }
