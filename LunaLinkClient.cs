@@ -31,6 +31,8 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
     private readonly LunaLinkOutbox _outbox;
     private LunaLinkConnection? _connection;
     private bool _registered;
+    private readonly SemaphoreSlim _replayLock = new(1, 1);
+    private readonly ConcurrentDictionary<long, TaskCompletionSource<TagDeltaAckMessage>> _pendingDeltaAcks = new();
 
     private readonly ConcurrentDictionary<Guid, bool> _seenTags = new();
     private bool _isLicenseValid = false;
@@ -115,9 +117,6 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         // Start loops
         _ = Task.Run(() => HeartbeatLoop(ct), ct);
         _ = Task.Run(() => ChaosLoop(ct), ct);
-
-        // Replay outbox
-        await ReplayOutboxAsync(ct);
 
         // Wait until disconnected
         while (_connection.IsAlive && !ct.IsCancellationRequested)
@@ -226,86 +225,59 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         if (allowedDeltas.Count == 0) return;
         var deltaItems = allowedDeltas.ToArray();
 
-        bool sent = false;
+        // Persist first. The batch remains on disk until the master confirms application processing.
+        await _outbox.EnqueueBatchAsync(deltaItems, ct);
         if (_connection?.IsAlive == true && _registered)
-        {
-            try
-            {
-                var (payload, flags) = LunaLinkSerializer.Serialize(new TagDeltaMessage
-                {
-                    Deltas = deltaItems,
-                    BatchTimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-                });
-                var frame = _connection.BuildFrame(LunaLinkMessageType.TagDelta, payload, flags);
-                await _connection.SendAsync(frame, ct);
-                sent = true;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "LunaLink Client: Failed to send live tag delta. Buffering to outbox.");
-            }
-        }
-
-        if (!sent)
-        {
-            if (_isLicenseValid)
-            {
-                // Buffer to outbox for later replay
-                await _outbox.EnqueueAsync(deltaItems, ct);
-            }
-            else
-            {
-                var warnMsg = "LunaLink License Warning: Offline buffering (outbox) is disabled in Freemium mode. Configure a valid license key from lunasoft.az to enable offline buffering.";
-                _logger.LogWarning(warnMsg);
-                System.Diagnostics.Debug.WriteLine(warnMsg);
-            }
-        }
+            _ = Task.Run(() => ReplayOutboxAsync(ct), CancellationToken.None);
     }
 
     private async Task ReplayOutboxAsync(CancellationToken ct)
     {
         if (!_registered) return;
+        if (!await _replayLock.WaitAsync(0, ct)) return;
 
-        _logger.LogInformation("LunaLink Client: Starting outbox replay...");
-
-        while (!ct.IsCancellationRequested && _connection?.IsAlive == true && _registered)
+        try
         {
-            var batches = await _outbox.GetPendingBatchesAsync(50, ct);
-            if (batches.Count == 0) break;
-
-            _logger.LogInformation("LunaLink Client: Replaying {Count} outbox batches...", batches.Count);
-
-            foreach (var batch in batches)
+            _logger.LogInformation("LunaLink Client: Starting ordered outbox replay...");
+            while (!ct.IsCancellationRequested && _connection?.IsAlive == true && _registered)
             {
-                if (!_connection.IsAlive || !_registered) break;
+                var batch = (await _outbox.GetPendingSequenceBatchesAsync(1, ct)).FirstOrDefault();
+                if (batch == null) break;
 
                 try
                 {
+                    await _outbox.MarkAttemptAsync(batch.Id, ct);
+                    var waiter = new TaskCompletionSource<TagDeltaAckMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    if (!_pendingDeltaAcks.TryAdd(batch.Sequence, waiter)) return;
                     var (payload, flags) = LunaLinkSerializer.Serialize(new TagDeltaMessage
                     {
                         Deltas = batch.Deltas,
-                        BatchTimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                        BatchTimestampMs = batch.CreatedAtMs,
+                        NodeSequence = batch.Sequence
                     });
-
-                    // Set RequiresAck flag to ensure it is acknowledged before deleting
                     var frame = _connection.BuildFrame(
-                        LunaLinkMessageType.TagDelta, 
-                        payload, 
+                        LunaLinkMessageType.TagDelta,
+                        payload,
                         flags | LunaLinkFlags.RequiresAck);
-
                     await _connection.SendAsync(frame, ct);
-
-                    await _outbox.DeleteBatchAsync(batch.Id, ct);
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(_options.AckTimeoutSeconds));
+                    var ack = await waiter.Task.WaitAsync(timeout.Token);
+                    if (!ack.Accepted)
+                        throw new InvalidOperationException(ack.Error ?? $"Master expected sequence {ack.ExpectedSequence}.");
+                    await _outbox.DeleteBatchAsync(batch.Id, ct); // ACK is the only deletion path.
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "LunaLink Client: Failed to replay outbox batch {Id}. Retrying later.", batch.Id);
-                    return;
+                    _logger.LogWarning(ex, "LunaLink Client: Batch sequence {Sequence} was not acknowledged.", batch.Sequence);
+                    var seconds = Math.Min(_options.MaxRetryDelaySeconds, Math.Pow(2, Math.Min(batch.Attempts, 10)));
+                    await Task.Delay(TimeSpan.FromSeconds(seconds), ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 }
+                finally { _pendingDeltaAcks.TryRemove(batch.Sequence, out _); }
             }
+            _logger.LogInformation("LunaLink Client: Ordered outbox replay finished.");
         }
-
-        _logger.LogInformation("LunaLink Client: Outbox replay process finished.");
+        finally { _replayLock.Release(); }
     }
 
     private async Task OnFrameReceived(LunaLinkFrame frame, CancellationToken ct)
@@ -318,6 +290,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                 {
                     _registered = true;
                     _logger.LogInformation("LunaLink Client: Registered as '{NodeId}' with master.", ack.AssignedNodeId);
+                    _ = Task.Run(() => ReplayOutboxAsync(ct), CancellationToken.None);
 
                     // 1. Request initial snapshot from Master to prevent data divergence
                     _ = Task.Run(async () =>
@@ -379,6 +352,12 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             case LunaLinkMessageType.TagWriteCmd:
                 var cmd = LunaLinkSerializer.Deserialize<TagWriteCmdMessage>(frame.Payload, frame.Flags);
                 await HandleWriteCommand(cmd, ct);
+                break;
+
+            case LunaLinkMessageType.TagDeltaAck:
+                var deltaAck = LunaLinkSerializer.Deserialize<TagDeltaAckMessage>(frame.Payload, frame.Flags);
+                if (_pendingDeltaAcks.TryGetValue(deltaAck.NodeSequence, out var pendingAck))
+                    pendingAck.TrySetResult(deltaAck);
                 break;
 
             case LunaLinkMessageType.SnapshotResp:

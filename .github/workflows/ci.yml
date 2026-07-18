@@ -1,0 +1,23 @@
+name: LunaLink CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet restore tests/LunaLink.Tests/LunaLink.Tests.csproj
+      - run: dotnet test tests/LunaLink.Tests/LunaLink.Tests.csproj --configuration Debug --no-restore
+      - run: dotnet build LunaLink.csproj --configuration Release

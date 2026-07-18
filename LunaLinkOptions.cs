@@ -29,6 +29,10 @@ public sealed class LunaLinkOptions
     public string NodeId { get; set; } = Guid.NewGuid().ToString();
     public string NodeName { get; set; } = Environment.MachineName;
     public int ReconnectDelaySeconds { get; set; } = 5;
+    public int AckTimeoutSeconds { get; set; } = 5;
+    public int MaxRetryDelaySeconds { get; set; } = 60;
+    public long OutboxMaxBytes { get; set; } = 512L * 1024 * 1024;
+    public int OutboxRetentionDays { get; set; } = 7;
     public bool ValidateServerCertificate { get; set; } = true;
     public string? ClientCertificatePath { get; set; }
     public string? ClientCertificatePassword { get; set; }
