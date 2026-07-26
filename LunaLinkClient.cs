@@ -32,6 +32,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
     private LunaLinkConnection? _connection;
     private bool _registered;
     private readonly SemaphoreSlim _replayLock = new(1, 1);
+    private readonly SemaphoreSlim _reconfigureLock = new(1, 1);
     private readonly ConcurrentDictionary<long, TaskCompletionSource<TagDeltaAckMessage>> _pendingDeltaAcks = new();
 
     private readonly ConcurrentDictionary<Guid, bool> _seenTags = new();
@@ -41,6 +42,10 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
     private DateTime _lastCpuTime = DateTime.MinValue;
     private TimeSpan _lastProcessorTime;
+    private DateTimeOffset? _lastSuccessfulSync;
+    private DateTimeOffset? _connectedAt;
+    private long _reconnectCount;
+    private bool _hasConnected;
 
     public bool IsConnected => _connection?.IsAlive ?? false;
 
@@ -54,6 +59,45 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         _options = options.Value;
         _callback = callback;
         _outbox = outbox;
+    }
+
+    /// <summary>
+    /// Stops the current connection, applies new settings and reconnects without
+    /// restarting the host process. This is platform-independent.
+    /// </summary>
+    public async Task ReconfigureAsync(
+        Action<LunaLinkOptions> configure,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        await _reconfigureLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (_connection is not null)
+            {
+                await _connection.DisposeAsync();
+                _connection = null;
+            }
+
+            await StopAsync(cancellationToken);
+            _registered = false;
+            foreach (var pending in _pendingDeltaAcks.Values)
+                pending.TrySetCanceled(cancellationToken);
+            _pendingDeltaAcks.Clear();
+
+            configure(_options);
+            _options.LoadCertificates();
+
+            await StartAsync(CancellationToken.None);
+            _logger.LogInformation(
+                "LunaLink Client reconfigured. Target: {Host}:{Port}",
+                _options.MasterHost,
+                _options.Port);
+        }
+        finally
+        {
+            _reconfigureLock.Release();
+        }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -103,6 +147,9 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         }
 
         _connection = new LunaLinkConnection(stream, _options.MasterHost!, _logger);
+        _connectedAt = DateTimeOffset.UtcNow;
+        if (_hasConnected) Interlocked.Increment(ref _reconnectCount);
+        _hasConnected = true;
         _connection.FrameReceived += frame => OnFrameReceived(frame, ct);
         _connection.Disconnected += () =>
         {
@@ -166,13 +213,21 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             try
             {
                 var deviceCount = await _callback.GetConnectedDeviceCountAsync(ct);
+                var outbox = await _outbox.GetStatsAsync(ct);
 
                 var (payload, flags) = LunaLinkSerializer.Serialize(new HeartbeatMessage
                 {
                     TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                     ConnectedDeviceCount = deviceCount,
                     CpuPercent = GetCpuPercent(),
-                    AvailableMemoryBytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes
+                    AvailableMemoryBytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes,
+                    PendingOutboxBatches = outbox.PendingBatches,
+                    PendingOutboxTagValues = outbox.PendingTagValues,
+                    PendingOutboxBytes = outbox.PendingBytes,
+                    OldestOutboxAgeSeconds = outbox.OldestAgeSeconds,
+                    LastSuccessfulSyncMs = _lastSuccessfulSync?.ToUnixTimeMilliseconds(),
+                    ConnectedAtMs = _connectedAt?.ToUnixTimeMilliseconds() ?? 0,
+                    ReconnectCount = Interlocked.Read(ref _reconnectCount)
                 });
                 var frame = _connection!.BuildFrame(LunaLinkMessageType.Heartbeat, payload, flags);
                 await _connection.SendAsync(frame, ct);
@@ -266,6 +321,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     if (!ack.Accepted)
                         throw new InvalidOperationException(ack.Error ?? $"Master expected sequence {ack.ExpectedSequence}.");
                     await _outbox.DeleteBatchAsync(batch.Id, ct); // ACK is the only deletion path.
+                    _lastSuccessfulSync = DateTimeOffset.UtcNow;
                 }
                 catch (Exception ex)
                 {
