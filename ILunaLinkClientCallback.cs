@@ -32,7 +32,9 @@ public sealed record LunaLinkTagInventory(
     [property: Key(2)] string Description,
     [property: Key(3)] string Unit,
     [property: Key(4)] string? CurrentValue,
-    [property: Key(5)] byte Quality);
+    [property: Key(5)] byte Quality,
+    [property: Key(6)] string DataType,
+    [property: Key(7)] long TimestampMs);
 
 public sealed record LunaLinkInventory(
     LunaLinkDeviceInventory[] Devices,
