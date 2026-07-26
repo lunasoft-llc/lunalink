@@ -22,11 +22,14 @@ public sealed class LunaLinkNodeTracker
         _logger = logger;
     }
 
-    public void RegisterConnection(string nodeId, LunaLinkConnection conn)
+    public void RegisterConnection(string nodeId, string nodeName, LunaLinkConnection conn)
     {
-        _nodes[nodeId] = new NodeState(nodeId, conn, DateTimeOffset.UtcNow, SubscribedTags: new ConcurrentDictionary<Guid, bool>());
+        _nodes[nodeId] = new NodeState(nodeId, nodeName, conn, DateTimeOffset.UtcNow, SubscribedTags: new ConcurrentDictionary<Guid, bool>());
         _logger.LogInformation("LunaLinkNodeTracker: Node '{NodeId}' registered. Total: {Count}", nodeId, _nodes.Count);
     }
+
+    public void RegisterConnection(string nodeId, LunaLinkConnection conn) =>
+        RegisterConnection(nodeId, string.Empty, conn);
 
     public void RegisterSubscriptions(string nodeId, IEnumerable<Guid> tagIds)
     {
@@ -63,7 +66,9 @@ public sealed class LunaLinkNodeTracker
                 OldestOutboxAgeSeconds = hb.OldestOutboxAgeSeconds,
                 LastSuccessfulSyncMs = hb.LastSuccessfulSyncMs,
                 ConnectedAtMs = hb.ConnectedAtMs,
-                ReconnectCount = hb.ReconnectCount
+                ReconnectCount = hb.ReconnectCount,
+                Devices = hb.Devices,
+                Tags = hb.Tags
             };
         }
     }
@@ -177,6 +182,7 @@ public sealed class LunaLinkNodeTracker
 
 public record NodeState(
     string NodeId,
+    string NodeName,
     LunaLinkConnection Connection,
     DateTimeOffset LastHeartbeat,
     float CpuPercent = 0,
@@ -192,5 +198,7 @@ public record NodeState(
     ConcurrentDictionary<Guid, bool>? SubscribedTags = null,
     long SequenceGapCount = 0,
     long? LastExpectedSequence = null,
-    long? LastReceivedSequence = null
+    long? LastReceivedSequence = null,
+    LunaLinkDeviceInventory[]? Devices = null,
+    LunaLinkTagInventory[]? Tags = null
 );

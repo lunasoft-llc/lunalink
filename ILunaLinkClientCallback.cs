@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using MessagePack;
 
 namespace LunaLink;
 
@@ -15,10 +16,34 @@ public class LunaLinkTagSnapshot
     public LunaLinkDataType DataType { get; set; }
 }
 
+[MessagePackObject]
+public sealed record LunaLinkDeviceInventory(
+    [property: Key(0)] string Id,
+    [property: Key(1)] string Name,
+    [property: Key(2)] string DriverId,
+    [property: Key(3)] bool IsEnabled,
+    [property: Key(4)] string HealthStatus,
+    [property: Key(5)] long LastSeenAtMs);
+
+[MessagePackObject]
+public sealed record LunaLinkTagInventory(
+    [property: Key(0)] string Id,
+    [property: Key(1)] string Name,
+    [property: Key(2)] string Description,
+    [property: Key(3)] string Unit,
+    [property: Key(4)] string? CurrentValue,
+    [property: Key(5)] byte Quality);
+
+public sealed record LunaLinkInventory(
+    LunaLinkDeviceInventory[] Devices,
+    LunaLinkTagInventory[] Tags);
+
 public interface ILunaLinkClientCallback
 {
     Task<List<LunaLinkTagSnapshot>> GetSnapshotAsync(IEnumerable<Guid>? tagIds, CancellationToken ct);
     Task ProcessDataPointAsync(Guid tagId, string? tagName, object? value, LunaLinkQuality quality, DateTimeOffset timestamp, LunaLinkDataType dataType);
     Task<bool> WriteTagAsync(Guid tagId, string? tagName, object? value, CancellationToken ct);
     Task<int> GetConnectedDeviceCountAsync(CancellationToken ct);
+    Task<LunaLinkInventory> GetInventoryAsync(CancellationToken ct) =>
+        Task.FromResult(new LunaLinkInventory([], []));
 }

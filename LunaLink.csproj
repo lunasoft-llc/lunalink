@@ -3,7 +3,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>1.0.34</Version>
+    <Version>1.0.36</Version>
     <Authors>LunaSoft</Authors>
     <Description>LunaLink node-to-master communication and data synchronization library.</Description>
     <PackageId>LunaLink</PackageId>
