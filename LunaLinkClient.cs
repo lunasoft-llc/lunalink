@@ -213,6 +213,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             try
             {
                 var deviceCount = await _callback.GetConnectedDeviceCountAsync(ct);
+                var inventory = await _callback.GetInventoryAsync(ct);
                 var outbox = await _outbox.GetStatsAsync(ct);
 
                 var (payload, flags) = LunaLinkSerializer.Serialize(new HeartbeatMessage
@@ -227,7 +228,9 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     OldestOutboxAgeSeconds = outbox.OldestAgeSeconds,
                     LastSuccessfulSyncMs = _lastSuccessfulSync?.ToUnixTimeMilliseconds(),
                     ConnectedAtMs = _connectedAt?.ToUnixTimeMilliseconds() ?? 0,
-                    ReconnectCount = Interlocked.Read(ref _reconnectCount)
+                    ReconnectCount = Interlocked.Read(ref _reconnectCount),
+                    Devices = inventory.Devices,
+                    Tags = inventory.Tags
                 });
                 var frame = _connection!.BuildFrame(LunaLinkMessageType.Heartbeat, payload, flags);
                 await _connection.SendAsync(frame, ct);

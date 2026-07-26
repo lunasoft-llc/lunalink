@@ -90,6 +90,8 @@ public sealed class HeartbeatMessage
     [Key(8)] public long? LastSuccessfulSyncMs { get; set; }
     [Key(9)] public long ConnectedAtMs { get; set; }
     [Key(10)] public long ReconnectCount { get; set; }
+    [Key(11)] public LunaLinkDeviceInventory[] Devices { get; set; } = [];
+    [Key(12)] public LunaLinkTagInventory[] Tags { get; set; } = [];
 }
 
 // ── HEARTBEAT_ACK (Master → Node) ─────────────────────────────────────

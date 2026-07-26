@@ -179,7 +179,7 @@ public sealed class LunaLinkServer : BackgroundService
         }
 
         conn.NodeId = hello.NodeId;
-        _nodeTracker.RegisterConnection(hello.NodeId, conn);
+        _nodeTracker.RegisterConnection(hello.NodeId, hello.NodeName, conn);
 
         // Notify callback (for DB upsert, heartbeat update, etc.)
         try
