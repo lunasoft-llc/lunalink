@@ -56,7 +56,14 @@ public sealed class LunaLinkNodeTracker
                 LastHeartbeat = DateTimeOffset.UtcNow,
                 CpuPercent = hb.CpuPercent,
                 ConnectedDeviceCount = hb.ConnectedDeviceCount,
-                AvailableMemoryBytes = hb.AvailableMemoryBytes
+                AvailableMemoryBytes = hb.AvailableMemoryBytes,
+                PendingOutboxBatches = hb.PendingOutboxBatches,
+                PendingOutboxTagValues = hb.PendingOutboxTagValues,
+                PendingOutboxBytes = hb.PendingOutboxBytes,
+                OldestOutboxAgeSeconds = hb.OldestOutboxAgeSeconds,
+                LastSuccessfulSyncMs = hb.LastSuccessfulSyncMs,
+                ConnectedAtMs = hb.ConnectedAtMs,
+                ReconnectCount = hb.ReconnectCount
             };
         }
     }
@@ -175,6 +182,13 @@ public record NodeState(
     float CpuPercent = 0,
     int ConnectedDeviceCount = 0,
     long AvailableMemoryBytes = 0,
+    long PendingOutboxBatches = 0,
+    long PendingOutboxTagValues = 0,
+    long PendingOutboxBytes = 0,
+    double OldestOutboxAgeSeconds = 0,
+    long? LastSuccessfulSyncMs = null,
+    long ConnectedAtMs = 0,
+    long ReconnectCount = 0,
     ConcurrentDictionary<Guid, bool>? SubscribedTags = null,
     long SequenceGapCount = 0,
     long? LastExpectedSequence = null,

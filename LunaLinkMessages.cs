@@ -83,6 +83,13 @@ public sealed class HeartbeatMessage
     [Key(1)] public int ConnectedDeviceCount { get; set; }
     [Key(2)] public float CpuPercent { get; set; }
     [Key(3)] public long AvailableMemoryBytes { get; set; }
+    [Key(4)] public long PendingOutboxBatches { get; set; }
+    [Key(5)] public long PendingOutboxTagValues { get; set; }
+    [Key(6)] public long PendingOutboxBytes { get; set; }
+    [Key(7)] public double OldestOutboxAgeSeconds { get; set; }
+    [Key(8)] public long? LastSuccessfulSyncMs { get; set; }
+    [Key(9)] public long ConnectedAtMs { get; set; }
+    [Key(10)] public long ReconnectCount { get; set; }
 }
 
 // ── HEARTBEAT_ACK (Master → Node) ─────────────────────────────────────

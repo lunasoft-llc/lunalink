@@ -71,8 +71,11 @@ public sealed class LunaLinkServer : BackgroundService
         Stream stream = tcpClient.GetStream();
 
         // TLS upgrade (optional)
-        if (_options.Certificate != null)
+        if (_options.UseTls)
         {
+            if (_options.Certificate == null)
+                throw new InvalidOperationException("TLS is enabled but no LunaLink server certificate is configured.");
+
             var sslStream = new SslStream(stream, false, ValidateClientCertificate);
             await sslStream.AuthenticateAsServerAsync(
                 new SslServerAuthenticationOptions
@@ -256,6 +259,7 @@ public sealed class LunaLinkServer : BackgroundService
     {
         var hb = LunaLinkSerializer.Deserialize<HeartbeatMessage>(frame.Payload, frame.Flags);
         _nodeTracker.UpdateHeartbeat(conn.NodeId ?? "", hb);
+        await _callback.OnNodeHeartbeatAsync(conn.NodeId ?? "", hb, ct);
 
         // Notify callback about heartbeat update in database
         try

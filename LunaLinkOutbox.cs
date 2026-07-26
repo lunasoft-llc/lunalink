@@ -6,6 +6,7 @@ using Microsoft.Extensions.Options;
 namespace LunaLink;
 
 public sealed record LunaLinkOutboxBatch(long Id, long Sequence, long CreatedAtMs, TagDeltaItem[] Deltas, int Attempts);
+public sealed record LunaLinkOutboxStats(long PendingBatches, long PendingTagValues, long PendingBytes, double OldestAgeSeconds);
 
 /// <summary>Durable, ordered node outbox. Records are deleted only after application-level master ACK.</summary>
 public sealed class LunaLinkOutbox : IAsyncDisposable
@@ -58,7 +59,8 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
                 sequence INTEGER,
                 payload BLOB NOT NULL,
                 created_at INTEGER NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0
+                attempts INTEGER NOT NULL DEFAULT 0,
+                item_count INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS quarantine (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,6 +74,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
         await cmd.ExecuteNonQueryAsync(ct);
         await EnsureColumnAsync("sequence", "INTEGER", ct);
         await EnsureColumnAsync("attempts", "INTEGER NOT NULL DEFAULT 0", ct);
+        await EnsureColumnAsync("item_count", "INTEGER NOT NULL DEFAULT 1", ct);
         await using var migrate = _db.CreateCommand();
         migrate.CommandText = """
             UPDATE outbox SET sequence=id WHERE sequence IS NULL;
@@ -140,10 +143,11 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
             await using (var insert = _db.CreateCommand())
             {
                 insert.Transaction = (SqliteTransaction)tx;
-                insert.CommandText = "INSERT INTO outbox(sequence,payload,created_at) VALUES(@s,@p,@t)";
+                insert.CommandText = "INSERT INTO outbox(sequence,payload,created_at,item_count) VALUES(@s,@p,@t,@c)";
                 insert.Parameters.AddWithValue("@s", sequence);
                 insert.Parameters.AddWithValue("@p", payload);
                 insert.Parameters.AddWithValue("@t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                insert.Parameters.AddWithValue("@c", deltas.LongLength);
                 await insert.ExecuteNonQueryAsync(ct);
             }
             await using (var advance = _db.CreateCommand())
@@ -213,6 +217,31 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
             await using var cmd = _db.CreateCommand();
             cmd.CommandText = "SELECT COUNT(*) FROM outbox";
             return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
+        }
+        finally { _lock.Release(); }
+    }
+
+    public async Task<LunaLinkOutboxStats> GetStatsAsync(CancellationToken ct = default)
+    {
+        if (_db == null) return new(0, 0, 0, 0);
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await using var cmd = _db.CreateCommand();
+            cmd.CommandText = """
+                SELECT COUNT(*), COALESCE(SUM(item_count),0), COALESCE(SUM(LENGTH(payload)),0), MIN(created_at)
+                FROM outbox
+                """;
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            await reader.ReadAsync(ct);
+            var batches = reader.GetInt64(0);
+            var tagValues = reader.GetInt64(1);
+            var bytes = reader.GetInt64(2);
+            var oldestAge = reader.IsDBNull(3)
+                ? 0
+                : Math.Max(0, (DateTimeOffset.UtcNow -
+                    DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(3))).TotalSeconds);
+            return new(batches, tagValues, bytes, oldestAge);
         }
         finally { _lock.Release(); }
     }
