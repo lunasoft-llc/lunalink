@@ -49,7 +49,15 @@ internal sealed class LunaLinkInbox : IAsyncDisposable
             cmd.CommandText = "SELECT last_processed FROM node_sequence WHERE node_id=@n";
             cmd.Parameters.AddWithValue("@n", nodeId);
             var value = await cmd.ExecuteScalarAsync(ct);
-            var last = value == null ? 0 : Convert.ToInt64(value);
+            if (value == null)
+            {
+                // A master may be reinstalled while the node retains its durable outbox.
+                // With no prior inbox state, the oldest batch still held by the node is
+                // the only safe baseline; later packets remain strictly ordered from it.
+                return new(InboxDecision.Accept, sequence);
+            }
+
+            var last = Convert.ToInt64(value);
             var expected = checked(last + 1);
             if (sequence <= last) return new(InboxDecision.Duplicate, expected);
             if (sequence != expected) return new(InboxDecision.Gap, expected);
