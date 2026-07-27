@@ -89,6 +89,17 @@ public sealed class LunaLinkNodeTracker
             };
     }
 
+    public void ResolveSequenceGap(string nodeId)
+    {
+        if (_nodes.TryGetValue(nodeId, out var state))
+            _nodes[nodeId] = state with
+            {
+                SequenceGapCount = 0,
+                LastExpectedSequence = null,
+                LastReceivedSequence = null
+            };
+    }
+
     private readonly ConcurrentDictionary<uint, TaskCompletionSource<bool>> _pendingWrites = new();
 
     /// <summary>

@@ -141,6 +141,26 @@ public sealed class ReliableDeliveryTests : IDisposable
     }
 
     [Fact]
+    public async Task NodeTracker_ClearsSequenceGapAfterSuccessfulResync()
+    {
+        var tracker = new LunaLinkNodeTracker(NullLogger<LunaLinkNodeTracker>.Instance);
+        await using var connection = new LunaLinkConnection(
+            new MemoryStream(),
+            "test",
+            NullLogger.Instance);
+        tracker.RegisterConnection("node-a", connection);
+        tracker.RecordSequenceGap("node-a", 10, 50);
+
+        tracker.ResolveSequenceGap("node-a");
+
+        var state = tracker.GetNode("node-a");
+        state.Should().NotBeNull();
+        state!.SequenceGapCount.Should().Be(0);
+        state.LastExpectedSequence.Should().BeNull();
+        state.LastReceivedSequence.Should().BeNull();
+    }
+
+    [Fact]
     public async Task Outbox_MigratesLegacyRowsWithoutLosingPendingData()
     {
         var path = Path.Combine(_dataDir, "outbox.db");
