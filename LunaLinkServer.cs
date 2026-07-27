@@ -233,6 +233,7 @@ public sealed class LunaLinkServer : BackgroundService
                     msg.NodeSequence);
                 await ProcessDeltasAsync(msg.Deltas, ct);
                 await _inbox.CommitAsync(conn.NodeId, msg.NodeSequence, ct);
+                _nodeTracker.ResolveSequenceGap(conn.NodeId);
                 await SendDeltaAckAsync(conn, msg.NodeSequence, true, msg.NodeSequence + 1, false, null, ct);
                 return;
             }
