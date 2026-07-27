@@ -296,7 +296,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
         try
         {
-            _logger.LogInformation("LunaLink Client: Starting ordered outbox replay...");
+            _logger.LogDebug("LunaLink Client: Starting ordered outbox replay...");
             while (!ct.IsCancellationRequested && _connection?.IsAlive == true && _registered)
             {
                 var batch = (await _outbox.GetPendingSequenceBatchesAsync(1, ct)).FirstOrDefault();
@@ -351,7 +351,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                 }
                 finally { _pendingDeltaAcks.TryRemove(batch.Sequence, out _); }
             }
-            _logger.LogInformation("LunaLink Client: Ordered outbox replay finished.");
+            _logger.LogDebug("LunaLink Client: Ordered outbox replay finished.");
         }
         finally { _replayLock.Release(); }
     }
