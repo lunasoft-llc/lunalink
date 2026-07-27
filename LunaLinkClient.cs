@@ -322,7 +322,17 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     timeout.CancelAfter(TimeSpan.FromSeconds(_options.AckTimeoutSeconds));
                     var ack = await waiter.Task.WaitAsync(timeout.Token);
                     if (!ack.Accepted)
+                    {
+                        if (ack.ExpectedSequence < batch.Sequence &&
+                            await TrySendResyncBaselineAsync(batch.Sequence, ct))
+                        {
+                            await _outbox.DeleteBatchAsync(batch.Id, ct);
+                            _lastSuccessfulSync = DateTimeOffset.UtcNow;
+                            continue;
+                        }
+
                         throw new InvalidOperationException(ack.Error ?? $"Master expected sequence {ack.ExpectedSequence}.");
+                    }
                     await _outbox.DeleteBatchAsync(batch.Id, ct); // ACK is the only deletion path.
                     _lastSuccessfulSync = DateTimeOffset.UtcNow;
                 }
@@ -337,6 +347,65 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             _logger.LogInformation("LunaLink Client: Ordered outbox replay finished.");
         }
         finally { _replayLock.Release(); }
+    }
+
+    private async Task<bool> TrySendResyncBaselineAsync(long sequence, CancellationToken ct)
+    {
+        var connection = _connection;
+        if (connection?.IsAlive != true || !_registered) return false;
+
+        var snapshot = await _callback.GetSnapshotAsync(null, ct);
+        if (snapshot.Count == 0)
+        {
+            _logger.LogError(
+                "LunaLink Client: Cannot recover sequence gap because the local full-state snapshot is empty.");
+            return false;
+        }
+
+        var deltas = snapshot.Select(tag => new TagDeltaItem
+        {
+            TagId = LunaLinkSerializer.GuidToBytes(tag.TagId),
+            TagName = tag.TagName,
+            ValueBytes = LunaLinkValueEncoder.Encode(tag.Value, tag.DataType),
+            Quality = (byte)tag.Quality,
+            TimestampMs = tag.Timestamp.ToUnixTimeMilliseconds(),
+            DataType = (byte)tag.DataType
+        }).ToArray();
+
+        var waiter = new TaskCompletionSource<TagDeltaAckMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingDeltaAcks[sequence] = waiter;
+        var (payload, flags) = LunaLinkSerializer.Serialize(new TagDeltaMessage
+        {
+            Deltas = deltas,
+            BatchTimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            NodeSequence = sequence,
+            IsResyncBaseline = true
+        });
+
+        _logger.LogWarning(
+            "LunaLink Client: Sending full-state resync baseline with {Count} tags at sequence {Sequence}.",
+            deltas.Length,
+            sequence);
+        await connection.SendAsync(
+            connection.BuildFrame(LunaLinkMessageType.TagDelta, payload, flags | LunaLinkFlags.RequiresAck),
+            ct);
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(_options.AckTimeoutSeconds));
+        var ack = await waiter.Task.WaitAsync(timeout.Token);
+        if (!ack.Accepted)
+        {
+            _logger.LogError(
+                "LunaLink Client: Master rejected full-state resync baseline at sequence {Sequence}: {Error}",
+                sequence,
+                ack.Error);
+            return false;
+        }
+
+        _logger.LogWarning(
+            "LunaLink Client: Full-state resync completed at sequence {Sequence}; ordered replay will continue.",
+            sequence);
+        return true;
     }
 
     private async Task OnFrameReceived(LunaLinkFrame frame, CancellationToken ct)

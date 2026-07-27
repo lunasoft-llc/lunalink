@@ -32,6 +32,7 @@ public sealed class TagDeltaMessage
     [Key(0)] public TagDeltaItem[] Deltas { get; set; } = [];
     [Key(1)] public long BatchTimestampMs { get; set; }
     [Key(2)] public long NodeSequence { get; set; }
+    [Key(3)] public bool IsResyncBaseline { get; set; }
 }
 
 [MessagePackObject]
