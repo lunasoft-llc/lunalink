@@ -277,7 +277,7 @@ public class MyService
 ```json
 {
   "LunaLink": {
-    "Port": 7777,
+    "Port": 7788,
     "UseTls": false,
     "AuthToken": "your-secret-token",
     "LicenseKey": "LUNA-RSA.eyJwcm9kIjoibHV...",
@@ -304,7 +304,7 @@ public class MyService
 
 | Property | Default | Mode | Description |
 |----------|---------|------|-------------|
-| `Port` | `7777` | Both | TCP port for LunaLink communication |
+| `Port` | `7788` | Both | TCP port for LunaLink communication |
 | `UseTls` | `false` | Both | Enable TLS 1.3 encryption |
 | `AuthToken` | `null` | Both | Authentication token for node registration validation |
 | `LicenseKey` | `null` | Client | License key from [lunasoft.az](https://lunasoft.az) |
@@ -452,6 +452,7 @@ Node                                    Master
 4. After reconnect, pending batches are replayed in sequence order; timestamps remain intact inside each batch.
 5. The Master persists the last processed sequence per node, accepts duplicates idempotently, and rejects sequence gaps with the expected sequence number.
 6. A batch is removed only after an accepted application acknowledgement. Duplicate acknowledgements also safely complete a replayed batch.
+7. If retention or quarantine makes the expected sequence unavailable, the Node automatically sends a full-state resync baseline; the Master applies it, advances the durable sequence, and ordered replay continues without database cleanup.
 
 ---
 

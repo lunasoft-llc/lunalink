@@ -88,6 +88,41 @@ public sealed class ReliableDeliveryTests : IDisposable
     }
 
     [Fact]
+    public async Task MasterInbox_ResyncBaselineAdvancesPastUnavailableGap()
+    {
+        var inbox = new LunaLinkInbox(NullLogger.Instance);
+        await inbox.InitializeAsync(CancellationToken.None);
+        await inbox.CommitAsync("node-a", 10, CancellationToken.None);
+
+        (await inbox.CheckAsync("node-a", 50, CancellationToken.None)).Decision
+            .Should().Be(InboxDecision.Gap);
+
+        await inbox.CommitAsync("node-a", 50, CancellationToken.None);
+        var next = await inbox.CheckAsync("node-a", 51, CancellationToken.None);
+        next.Decision.Should().Be(InboxDecision.Accept);
+        next.ExpectedSequence.Should().Be(51);
+        await inbox.DisposeAsync();
+    }
+
+    [Fact]
+    public void TagDeltaMessage_PreservesResyncBaselineFlag()
+    {
+        var message = new TagDeltaMessage
+        {
+            NodeSequence = 50,
+            IsResyncBaseline = true,
+            Deltas = [Delta(50)]
+        };
+
+        var roundTrip = MessagePackSerializer.Deserialize<TagDeltaMessage>(
+            MessagePackSerializer.Serialize(message));
+
+        roundTrip.IsResyncBaseline.Should().BeTrue();
+        roundTrip.NodeSequence.Should().Be(50);
+        roundTrip.Deltas.Should().ContainSingle();
+    }
+
+    [Fact]
     public async Task Outbox_MigratesLegacyRowsWithoutLosingPendingData()
     {
         var path = Path.Combine(_dataDir, "outbox.db");

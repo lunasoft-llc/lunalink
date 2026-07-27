@@ -12,7 +12,7 @@ public sealed class LunaLinkOptions
     public const string Section = "LunaLink";
 
     // Common
-    public int Port { get; set; } = 7777;
+    public int Port { get; set; } = 7788;
     public bool UseTls { get; set; } = false;
     public string? AuthToken { get; set; }
     public bool ClientCertificateRequired { get; set; } = false;

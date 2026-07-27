@@ -15,7 +15,7 @@ using Microsoft.Extensions.Options;
 namespace LunaLink;
 
 /// <summary>
-/// LunaLink Master Server: listens on TCP port 7777 for incoming Node connections.
+/// LunaLink Master Server: listens on TCP port 7788 for incoming Node connections.
 /// Runs as a BackgroundService.
 /// </summary>
 public sealed class LunaLinkServer : BackgroundService
@@ -224,11 +224,31 @@ public sealed class LunaLinkServer : BackgroundService
                 conn.NodeId, check.ExpectedSequence, msg.NodeSequence);
             _nodeTracker.RecordSequenceGap(conn.NodeId, check.ExpectedSequence, msg.NodeSequence);
             await _callback.OnSequenceGapAsync(conn.NodeId, check.ExpectedSequence, msg.NodeSequence, ct);
+
+            if (msg.IsResyncBaseline)
+            {
+                _logger.LogWarning(
+                    "LunaLink accepting full-state resync baseline for node {NodeId} at sequence {Sequence}; unavailable historical deltas were skipped.",
+                    conn.NodeId,
+                    msg.NodeSequence);
+                await ProcessDeltasAsync(msg.Deltas, ct);
+                await _inbox.CommitAsync(conn.NodeId, msg.NodeSequence, ct);
+                await SendDeltaAckAsync(conn, msg.NodeSequence, true, msg.NodeSequence + 1, false, null, ct);
+                return;
+            }
+
             await SendDeltaAckAsync(conn, msg.NodeSequence, false, check.ExpectedSequence, false, "Sequence gap detected.", ct);
             return;
         }
 
-        foreach (var delta in msg.Deltas)
+        await ProcessDeltasAsync(msg.Deltas, ct);
+        await _inbox.CommitAsync(conn.NodeId, msg.NodeSequence, ct);
+        await SendDeltaAckAsync(conn, msg.NodeSequence, true, msg.NodeSequence + 1, false, null, ct);
+    }
+
+    private async Task ProcessDeltasAsync(IEnumerable<TagDeltaItem> deltas, CancellationToken ct)
+    {
+        foreach (var delta in deltas)
         {
             var tagId = LunaLinkSerializer.BytesToGuid(delta.TagId);
             var quality = (LunaLinkQuality)delta.Quality;
@@ -237,8 +257,6 @@ public sealed class LunaLinkServer : BackgroundService
 
             await _callback.ProcessDataPointAsync(tagId, delta.TagName, value, quality, timestamp, (LunaLinkDataType)delta.DataType);
         }
-        await _inbox.CommitAsync(conn.NodeId, msg.NodeSequence, ct);
-        await SendDeltaAckAsync(conn, msg.NodeSequence, true, msg.NodeSequence + 1, false, null, ct);
     }
 
     private static async Task SendDeltaAckAsync(LunaLinkConnection conn, long sequence, bool accepted,
