@@ -56,6 +56,24 @@ public sealed class ReliableDeliveryTests : IDisposable
     }
 
     [Fact]
+    public async Task Outbox_ResyncSupersedesBacklogThroughBaselineSequence()
+    {
+        var outbox = CreateOutbox();
+        await outbox.InitializeAsync();
+        await outbox.EnqueueBatchAsync([Delta(1)]);
+        await outbox.EnqueueBatchAsync([Delta(2)]);
+        await outbox.EnqueueBatchAsync([Delta(3)]);
+
+        var baseline = await outbox.GetLatestPendingSequenceAsync();
+        baseline.Should().Be(3);
+        (await outbox.DeleteThroughSequenceAsync(baseline!.Value)).Should().Be(3);
+        (await outbox.GetPendingCountAsync()).Should().Be(0);
+
+        (await outbox.EnqueueBatchAsync([Delta(4)])).Should().Be(4);
+        await outbox.DisposeAsync();
+    }
+
+    [Fact]
     public async Task Outbox_QuarantinesCorruptDatabaseAndRecovers()
     {
         await File.WriteAllBytesAsync(Path.Combine(_dataDir, "outbox.db"), [1, 2, 3, 4, 5]);

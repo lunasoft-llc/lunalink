@@ -194,6 +194,34 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
     public async Task DeleteBatchAsync(long id, CancellationToken ct = default) =>
         await ExecuteByIdAsync("DELETE FROM outbox WHERE id=@id", id, ct);
 
+    public async Task<long?> GetLatestPendingSequenceAsync(CancellationToken ct = default)
+    {
+        if (_db == null) return null;
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await using var cmd = _db.CreateCommand();
+            cmd.CommandText = "SELECT MAX(sequence) FROM outbox";
+            var value = await cmd.ExecuteScalarAsync(ct);
+            return value is null or DBNull ? null : Convert.ToInt64(value);
+        }
+        finally { _lock.Release(); }
+    }
+
+    public async Task<int> DeleteThroughSequenceAsync(long sequence, CancellationToken ct = default)
+    {
+        if (_db == null) return 0;
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await using var cmd = _db.CreateCommand();
+            cmd.CommandText = "DELETE FROM outbox WHERE sequence <= @sequence";
+            cmd.Parameters.AddWithValue("@sequence", sequence);
+            return await cmd.ExecuteNonQueryAsync(ct);
+        }
+        finally { _lock.Release(); }
+    }
+
     private async Task ExecuteByIdAsync(string sql, long id, CancellationToken ct)
     {
         if (_db == null) return;
