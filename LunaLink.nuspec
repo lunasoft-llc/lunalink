@@ -2,7 +2,7 @@
 <package>
   <metadata>
     <id>LunaLink</id>
-    <version>1.0.39</version>
+    <version>1.0.40</version>
     <authors>LunaSoft</authors>
     <owners>LunaSoft</owners>
     <description>LunaLink node-to-master communication and data synchronization library.</description>
