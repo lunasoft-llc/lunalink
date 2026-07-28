@@ -31,6 +31,7 @@ public sealed class LunaLinkOptions
     public int ReconnectDelaySeconds { get; set; } = 5;
     public int AckTimeoutSeconds { get; set; } = 5;
     public int MaxRetryDelaySeconds { get; set; } = 60;
+    public int OutboxReplayCollapseThreshold { get; set; } = 1_024;
     public long OutboxMaxBytes { get; set; } = 512L * 1024 * 1024;
     public int OutboxRetentionDays { get; set; } = 7;
     public bool ValidateServerCertificate { get; set; } = true;

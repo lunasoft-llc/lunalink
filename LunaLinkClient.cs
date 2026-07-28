@@ -304,6 +304,24 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
                 try
                 {
+                    if (_options.OutboxReplayCollapseThreshold > 0 &&
+                        await _outbox.GetPendingCountAsync(ct) >= _options.OutboxReplayCollapseThreshold)
+                    {
+                        var latestSequence = await _outbox.GetLatestPendingSequenceAsync(ct);
+                        if (latestSequence is long baselineSequence &&
+                            baselineSequence > batch.Sequence &&
+                            await TrySendResyncBaselineAsync(baselineSequence, ct))
+                        {
+                            var discarded = await _outbox.DeleteThroughSequenceAsync(baselineSequence, ct);
+                            _logger.LogWarning(
+                                "LunaLink Client: Collapsed {Count} stale outbox batches into a full-state baseline at sequence {Sequence}.",
+                                discarded,
+                                baselineSequence);
+                            _lastSuccessfulSync = DateTimeOffset.UtcNow;
+                            continue;
+                        }
+                    }
+
                     await _outbox.MarkAttemptAsync(batch.Id, ct);
                     var waiter = new TaskCompletionSource<TagDeltaAckMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
                     if (!_pendingDeltaAcks.TryAdd(batch.Sequence, waiter)) return;
@@ -316,7 +334,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     var frame = _connection.BuildFrame(
                         LunaLinkMessageType.TagDelta,
                         payload,
-                        flags | LunaLinkFlags.RequiresAck);
+                        flags);
                     await _connection.SendAsync(frame, ct);
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromSeconds(_options.AckTimeoutSeconds));
@@ -396,7 +414,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                 deltas.Length,
                 sequence);
             await connection.SendAsync(
-                connection.BuildFrame(LunaLinkMessageType.TagDelta, payload, flags | LunaLinkFlags.RequiresAck),
+                connection.BuildFrame(LunaLinkMessageType.TagDelta, payload, flags),
                 ct);
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
