@@ -287,6 +287,7 @@ public class MyService
     "ReconnectDelaySeconds": 5,
     "AckTimeoutSeconds": 5,
     "MaxRetryDelaySeconds": 60,
+    "OutboxReplayCollapseThreshold": 1024,
     "OutboxMaxBytes": 536870912,
     "OutboxRetentionDays": 7,
     "CertificatePath": "certs/server.pfx",
@@ -314,6 +315,7 @@ public class MyService
 | `ReconnectDelaySeconds` | `5` | Client | Delay between reconnection attempts (seconds) |
 | `AckTimeoutSeconds` | `5` | Client | Maximum wait for the Master's application-level tag-delta acknowledgement |
 | `MaxRetryDelaySeconds` | `60` | Client | Upper bound for exponential retry backoff |
+| `OutboxReplayCollapseThreshold` | `1024` | Client | Pending batch count that triggers an acknowledged full-state baseline and removes superseded historical deltas; set to `0` to retain every batch |
 | `OutboxMaxBytes` | `536870912` | Client | Maximum outbox database size; new batches are rejected when the limit is reached |
 | `OutboxRetentionDays` | `7` | Client | Maximum pending-data age before expired records are moved to quarantine |
 | `CertificatePath` | `null` | Server | Path to server .pfx certificate for TLS |
@@ -531,6 +533,7 @@ The [`LunaLinkOutbox`](LunaLink/LunaLinkOutbox.cs) is automatically initialized 
 - Each batch receives a persistent per-node sequence number and is replayed in sequence order after reconnect.
 - Rows are deleted only after the Master confirms successful processing with `TagDeltaAck`.
 - Missing acknowledgements use exponential backoff up to `MaxRetryDelaySeconds`.
+- When pending batches reach `OutboxReplayCollapseThreshold`, the Node sends one acknowledged full-state baseline at the latest sequence and removes superseded batches only after the Master accepts it. The local historian remains the source for full-resolution history.
 - The Master stores processed sequence state in `inbox.db`, ignores duplicate delivery, and reports sequence gaps through `LunaLinkNodeTracker` and `ILunaLinkServerCallback.OnSequenceGapAsync`.
 - `OutboxMaxBytes` rejects newest writes when the configured disk ceiling is reached; `OutboxRetentionDays` moves expired rows into the quarantine table.
 - SQLite integrity is checked at startup. A corrupt database is moved to the `quarantine` directory and a fresh outbox is created automatically.
