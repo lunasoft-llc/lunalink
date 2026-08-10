@@ -34,6 +34,8 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
     private readonly SemaphoreSlim _replayLock = new(1, 1);
     private readonly SemaphoreSlim _reconfigureLock = new(1, 1);
     private readonly ConcurrentDictionary<long, TaskCompletionSource<TagDeltaAckMessage>> _pendingDeltaAcks = new();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<HistoryBatchAckMessage>> _pendingHistoryAcks = new();
+    private readonly SemaphoreSlim _historySyncLock = new(1, 1);
 
     private readonly ConcurrentDictionary<Guid, bool> _seenTags = new();
     private bool _isLicenseValid = false;
@@ -46,6 +48,11 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
     private DateTimeOffset? _connectedAt;
     private long _reconnectCount;
     private bool _hasConnected;
+    private long _historySyncedSamples;
+    private long _historyRemainingSamples;
+    private long _historyTotalSamples;
+    private volatile bool _historySyncActive;
+    private string? _historySyncError;
 
     public bool IsConnected => _connection?.IsAlive ?? false;
 
@@ -102,6 +109,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        await _outbox.InitializeAsync(stoppingToken);
         _logger.LogInformation("LunaLink Client started. Target: {Host}:{Port}", _options.MasterHost, _options.Port);
 
         // Start periodic license validation task
@@ -177,7 +185,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             NodeId = _options.NodeId,
             NodeName = _options.NodeName,
             Version = typeof(LunaLinkClient).Assembly.GetName().Version?.ToString() ?? "1.0.0",
-            Capabilities = ["tag-delta", "heartbeat", "snapshot", "write"],
+            Capabilities = ["tag-delta", "heartbeat", "snapshot", "write", "history-sync-v1"],
             TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             AuthToken = _options.AuthToken
         });
@@ -230,7 +238,14 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     ConnectedAtMs = _connectedAt?.ToUnixTimeMilliseconds() ?? 0,
                     ReconnectCount = Interlocked.Read(ref _reconnectCount),
                     Devices = inventory.Devices,
-                    Tags = inventory.Tags
+                    Tags = inventory.Tags,
+                    HistorySyncMode = _options.HistorySyncMode.ToString().ToLowerInvariant(),
+                    HistorySyncActive = _historySyncActive,
+                    HistorySyncedSamples = Interlocked.Read(ref _historySyncedSamples),
+                    HistoryRemainingSamples = Interlocked.Read(ref _historyRemainingSamples),
+                    HistoryTotalSamples = Interlocked.Read(ref _historyTotalSamples),
+                    HistorySyncPercent = GetHistorySyncPercent(),
+                    HistorySyncError = _historySyncError
                 });
                 var frame = _connection!.BuildFrame(LunaLinkMessageType.Heartbeat, payload, flags);
                 await _connection.SendAsync(frame, ct);
@@ -283,6 +298,13 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         if (allowedDeltas.Count == 0) return;
         var deltaItems = allowedDeltas.ToArray();
 
+        if (!_isLicenseValid && (_connection?.IsAlive != true || !_registered))
+        {
+            _logger.LogWarning(
+                "LunaLink Client: Telemetry was not queued because the client is offline and persistent outbox is unavailable in Freemium mode.");
+            return;
+        }
+
         // Persist first. The batch remains on disk until the master confirms application processing.
         await _outbox.EnqueueBatchAsync(deltaItems, ct);
         if (_connection?.IsAlive == true && _registered)
@@ -304,7 +326,8 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
                 try
                 {
-                    if (_options.OutboxReplayCollapseThreshold > 0 &&
+                    if (_options.HistorySyncMode != LunaLinkHistorySyncMode.Full &&
+                        _options.OutboxReplayCollapseThreshold > 0 &&
                         await _outbox.GetPendingCountAsync(ct) >= _options.OutboxReplayCollapseThreshold)
                     {
                         var latestSequence = await _outbox.GetLatestPendingSequenceAsync(ct);
@@ -448,6 +471,10 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     _registered = true;
                     _logger.LogInformation("LunaLink Client: Registered as '{NodeId}' with master.", ack.AssignedNodeId);
                     _ = Task.Run(() => ReplayOutboxAsync(ct), CancellationToken.None);
+                    if (_options.HistorySyncMode == LunaLinkHistorySyncMode.Parallel)
+                        _ = Task.Run(() => SyncHistoryAsync(ct), CancellationToken.None);
+                    else if (_options.HistorySyncMode == LunaLinkHistorySyncMode.Discard)
+                        SaveHistoryCursor(new LunaLinkHistoryCursor(DateTimeOffset.UtcNow, Guid.Empty));
 
                     // 1. Request initial snapshot from Master to prevent data divergence
                     _ = Task.Run(async () =>
@@ -517,6 +544,12 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     pendingAck.TrySetResult(deltaAck);
                 break;
 
+            case LunaLinkMessageType.HistoryBatchAck:
+                var historyAck = LunaLinkSerializer.Deserialize<HistoryBatchAckMessage>(frame.Payload, frame.Flags);
+                if (_pendingHistoryAcks.TryGetValue(historyAck.BatchId, out var pendingHistoryAck))
+                    pendingHistoryAck.TrySetResult(historyAck);
+                break;
+
             case LunaLinkMessageType.SnapshotResp:
                 var snap = LunaLinkSerializer.Deserialize<SnapshotRespMessage>(frame.Payload, frame.Flags);
                 foreach (var tag in snap.Tags)
@@ -537,6 +570,110 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             case LunaLinkMessageType.HeartbeatAck:
                 break; // clock sync can be added here
         }
+    }
+
+    private async Task SyncHistoryAsync(CancellationToken ct)
+    {
+        if (!await _historySyncLock.WaitAsync(0, ct)) return;
+        try
+        {
+            var cursor = LoadHistoryCursor();
+            _historySyncError = null;
+            _historySyncActive = true;
+            var total = await _callback.CountHistorySamplesAsync(null, ct);
+            var remaining = await _callback.CountHistorySamplesAsync(cursor, ct);
+            Interlocked.Exchange(ref _historyTotalSamples, total);
+            Interlocked.Exchange(ref _historyRemainingSamples, remaining);
+            Interlocked.Exchange(ref _historySyncedSamples, Math.Max(0, total - remaining));
+            while (!ct.IsCancellationRequested && _registered && _connection?.IsAlive == true)
+            {
+                var batch = await _callback.GetHistoryBatchAsync(
+                    cursor, Math.Clamp(_options.HistoryBatchSize, 100, 10_000), ct);
+                if (batch.Samples.Count == 0) break;
+
+                var batchId = Guid.NewGuid().ToString("N");
+                var message = new HistoryBatchMessage
+                {
+                    BatchId = batchId,
+                    Samples = batch.Samples.Select(sample => new TagDeltaItem
+                    {
+                        TagId = LunaLinkSerializer.GuidToBytes(sample.TagId),
+                        TagName = sample.TagName,
+                        ValueBytes = LunaLinkValueEncoder.Encode(sample.Value, sample.DataType),
+                        Quality = (byte)sample.Quality,
+                        TimestampMs = sample.Timestamp.ToUnixTimeMilliseconds(),
+                        DataType = (byte)sample.DataType
+                    }).ToArray(),
+                    CursorTimestampMs = batch.Cursor.Timestamp.ToUnixTimeMilliseconds(),
+                    CursorTagId = LunaLinkSerializer.GuidToBytes(batch.Cursor.TagId),
+                    HasMore = batch.HasMore
+                };
+                var waiter = new TaskCompletionSource<HistoryBatchAckMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _pendingHistoryAcks[batchId] = waiter;
+                try
+                {
+                    var (payload, flags) = LunaLinkSerializer.Serialize(message);
+                    await _connection.SendAsync(
+                        _connection.BuildFrame(LunaLinkMessageType.HistoryBatch, payload, flags), ct);
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(_options.AckTimeoutSeconds * 2));
+                    var ack = await waiter.Task.WaitAsync(timeout.Token);
+                    if (!ack.Accepted) throw new InvalidOperationException(ack.Error ?? "History batch rejected.");
+                    cursor = batch.Cursor;
+                    SaveHistoryCursor(cursor);
+                    Interlocked.Add(ref _historySyncedSamples, batch.Samples.Count);
+                    Interlocked.Add(ref _historyRemainingSamples, -Math.Min(
+                        Interlocked.Read(ref _historyRemainingSamples), batch.Samples.Count));
+                    _logger.LogInformation(
+                        "LunaLink Client: Historian sync acknowledged {Count} samples through {Timestamp}.",
+                        batch.Samples.Count, cursor.Timestamp);
+                }
+                finally { _pendingHistoryAcks.TryRemove(batchId, out _); }
+
+                if (!batch.HasMore) break;
+                await Task.Delay(Math.Max(0, _options.HistoryBatchDelayMilliseconds), ct)
+                    .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _historySyncError = ex.Message;
+            _logger.LogWarning(ex, "LunaLink Client: Background historian sync paused; it will resume after reconnect.");
+        }
+        finally
+        {
+            _historySyncActive = false;
+            _historySyncLock.Release();
+        }
+    }
+
+    private double GetHistorySyncPercent()
+    {
+        var total = Interlocked.Read(ref _historyTotalSamples);
+        if (total <= 0) return 100;
+        var synced = Interlocked.Read(ref _historySyncedSamples);
+        return Math.Clamp(synced * 100d / total, 0, 100);
+    }
+
+    private LunaLinkHistoryCursor LoadHistoryCursor()
+    {
+        var path = _options.HistorySyncStatePath;
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            return new LunaLinkHistoryCursor(DateTimeOffset.UnixEpoch, Guid.Empty);
+        var parts = File.ReadAllText(path).Split('|');
+        return parts.Length == 2 && long.TryParse(parts[0], out var ms) && Guid.TryParse(parts[1], out var tagId)
+            ? new LunaLinkHistoryCursor(DateTimeOffset.FromUnixTimeMilliseconds(ms), tagId)
+            : new LunaLinkHistoryCursor(DateTimeOffset.UnixEpoch, Guid.Empty);
+    }
+
+    private void SaveHistoryCursor(LunaLinkHistoryCursor cursor)
+    {
+        var path = _options.HistorySyncStatePath;
+        if (string.IsNullOrWhiteSpace(path)) return;
+        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+        var temp = path + ".tmp";
+        File.WriteAllText(temp, $"{cursor.Timestamp.ToUnixTimeMilliseconds()}|{cursor.TagId:D}");
+        File.Move(temp, path, true);
     }
 
     private async Task HandleWriteCommand(TagWriteCmdMessage cmd, CancellationToken ct)

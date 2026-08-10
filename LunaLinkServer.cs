@@ -117,6 +117,10 @@ public sealed class LunaLinkServer : BackgroundService
                     await HandleTagDelta(conn, frame, ct);
                     break;
 
+                case LunaLinkMessageType.HistoryBatch:
+                    await HandleHistoryBatch(conn, frame, ct);
+                    break;
+
                 case LunaLinkMessageType.Heartbeat:
                     await HandleHeartbeat(conn, frame, ct);
                     break;
@@ -258,6 +262,35 @@ public sealed class LunaLinkServer : BackgroundService
 
             await _callback.ProcessDataPointAsync(tagId, delta.TagName, value, quality, timestamp, (LunaLinkDataType)delta.DataType);
         }
+    }
+
+    private async Task HandleHistoryBatch(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)
+    {
+        var msg = LunaLinkSerializer.Deserialize<HistoryBatchMessage>(frame.Payload, frame.Flags);
+        var ack = new HistoryBatchAckMessage { BatchId = msg.BatchId };
+        try
+        {
+            if (string.IsNullOrWhiteSpace(conn.NodeId))
+                throw new InvalidOperationException("Node is not registered.");
+            var samples = msg.Samples.Select(sample => new LunaLinkTagSnapshot
+            {
+                TagId = LunaLinkSerializer.BytesToGuid(sample.TagId),
+                TagName = sample.TagName,
+                Value = LunaLinkValueEncoder.Decode(sample.ValueBytes, (LunaLinkDataType)sample.DataType),
+                Quality = (LunaLinkQuality)sample.Quality,
+                Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(sample.TimestampMs),
+                DataType = (LunaLinkDataType)sample.DataType
+            }).ToArray();
+            await _callback.ProcessHistoryBatchAsync(conn.NodeId, samples, ct);
+            ack.Accepted = true;
+        }
+        catch (Exception ex)
+        {
+            ack.Error = ex.Message;
+            _logger.LogError(ex, "LunaLink historian batch {BatchId} failed for node {NodeId}.", msg.BatchId, conn.NodeId);
+        }
+        var (payload, flags) = LunaLinkSerializer.Serialize(ack);
+        await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.HistoryBatchAck, payload, flags), ct);
     }
 
     private static async Task SendDeltaAckAsync(LunaLinkConnection conn, long sequence, bool accepted,

@@ -40,6 +40,12 @@ public sealed record LunaLinkInventory(
     LunaLinkDeviceInventory[] Devices,
     LunaLinkTagInventory[] Tags);
 
+public sealed record LunaLinkHistoryCursor(DateTimeOffset Timestamp, Guid TagId);
+public sealed record LunaLinkHistoryBatch(
+    IReadOnlyList<LunaLinkTagSnapshot> Samples,
+    LunaLinkHistoryCursor Cursor,
+    bool HasMore);
+
 public interface ILunaLinkClientCallback
 {
     Task<List<LunaLinkTagSnapshot>> GetSnapshotAsync(IEnumerable<Guid>? tagIds, CancellationToken ct);
@@ -48,4 +54,9 @@ public interface ILunaLinkClientCallback
     Task<int> GetConnectedDeviceCountAsync(CancellationToken ct);
     Task<LunaLinkInventory> GetInventoryAsync(CancellationToken ct) =>
         Task.FromResult(new LunaLinkInventory([], []));
+    Task<LunaLinkHistoryBatch> GetHistoryBatchAsync(
+        LunaLinkHistoryCursor cursor, int limit, CancellationToken ct) =>
+        Task.FromResult(new LunaLinkHistoryBatch([], cursor, false));
+    Task<long> CountHistorySamplesAsync(LunaLinkHistoryCursor? after, CancellationToken ct) =>
+        Task.FromResult(0L);
 }

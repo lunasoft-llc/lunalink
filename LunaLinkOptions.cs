@@ -34,6 +34,10 @@ public sealed class LunaLinkOptions
     public int OutboxReplayCollapseThreshold { get; set; } = 1_024;
     public long OutboxMaxBytes { get; set; } = 512L * 1024 * 1024;
     public int OutboxRetentionDays { get; set; } = 7;
+    public LunaLinkHistorySyncMode HistorySyncMode { get; set; } = LunaLinkHistorySyncMode.Parallel;
+    public int HistoryBatchSize { get; set; } = 2_000;
+    public int HistoryBatchDelayMilliseconds { get; set; } = 100;
+    public string? HistorySyncStatePath { get; set; }
     public bool ValidateServerCertificate { get; set; } = true;
     public string? ClientCertificatePath { get; set; }
     public string? ClientCertificatePassword { get; set; }
@@ -52,4 +56,11 @@ public sealed class LunaLinkOptions
         if (!string.IsNullOrEmpty(ClientCertificatePath))
             ClientCertificate = X509CertificateLoader.LoadPkcs12FromFile(ClientCertificatePath, ClientCertificatePassword);
     }
+}
+
+public enum LunaLinkHistorySyncMode
+{
+    Discard = 0,
+    Full = 1,
+    Parallel = 2
 }

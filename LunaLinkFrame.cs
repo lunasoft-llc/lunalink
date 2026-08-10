@@ -137,5 +137,7 @@ public enum LunaLinkMessageType : byte
     Ping = 0x0C,
     Pong = 0x0D,
     Ack = 0x0E,
-    TagDeltaAck = 0x0F
+    TagDeltaAck = 0x0F,
+    HistoryBatch = 0x10,
+    HistoryBatchAck = 0x11
 }
