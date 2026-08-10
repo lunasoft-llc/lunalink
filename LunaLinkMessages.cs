@@ -56,6 +56,24 @@ public sealed class TagDeltaItem
     [Key(5)] public string? TagName { get; set; }
 }
 
+[MessagePackObject]
+public sealed class HistoryBatchMessage
+{
+    [Key(0)] public string BatchId { get; set; } = "";
+    [Key(1)] public TagDeltaItem[] Samples { get; set; } = [];
+    [Key(2)] public long CursorTimestampMs { get; set; }
+    [Key(3)] public byte[] CursorTagId { get; set; } = [];
+    [Key(4)] public bool HasMore { get; set; }
+}
+
+[MessagePackObject]
+public sealed class HistoryBatchAckMessage
+{
+    [Key(0)] public string BatchId { get; set; } = "";
+    [Key(1)] public bool Accepted { get; set; }
+    [Key(2)] public string? Error { get; set; }
+}
+
 // ── TAG_WRITE_CMD (Master → Node) ─────────────────────────────────────
 [MessagePackObject]
 public sealed class TagWriteCmdMessage
@@ -93,6 +111,13 @@ public sealed class HeartbeatMessage
     [Key(10)] public long ReconnectCount { get; set; }
     [Key(11)] public LunaLinkDeviceInventory[] Devices { get; set; } = [];
     [Key(12)] public LunaLinkTagInventory[] Tags { get; set; } = [];
+    [Key(13)] public string HistorySyncMode { get; set; } = "parallel";
+    [Key(14)] public bool HistorySyncActive { get; set; }
+    [Key(15)] public long HistorySyncedSamples { get; set; }
+    [Key(16)] public long HistoryRemainingSamples { get; set; }
+    [Key(17)] public long HistoryTotalSamples { get; set; }
+    [Key(18)] public double HistorySyncPercent { get; set; }
+    [Key(19)] public string? HistorySyncError { get; set; }
 }
 
 // ── HEARTBEAT_ACK (Master → Node) ─────────────────────────────────────

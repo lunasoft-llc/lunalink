@@ -12,4 +12,6 @@ public interface ILunaLinkServerCallback
     Task<List<LunaLinkTagSnapshot>> GetSnapshotAsync(IEnumerable<Guid>? tagIds, CancellationToken ct);
     Task OnNodeHeartbeatAsync(string nodeId, HeartbeatMessage heartbeat, CancellationToken ct) => Task.CompletedTask;
     Task OnSequenceGapAsync(string nodeId, long expectedSequence, long receivedSequence, CancellationToken ct) => Task.CompletedTask;
+    Task ProcessHistoryBatchAsync(string nodeId, IReadOnlyList<LunaLinkTagSnapshot> samples, CancellationToken ct) =>
+        Task.CompletedTask;
 }

@@ -28,6 +28,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
 
     public async Task InitializeAsync(CancellationToken ct = default)
     {
+        if (_db is not null) return;
         Directory.CreateDirectory(Path.GetDirectoryName(_dbPath)!);
         try
         {

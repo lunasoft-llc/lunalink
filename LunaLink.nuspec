@@ -2,10 +2,12 @@
 <package>
   <metadata>
     <id>LunaLink</id>
-    <version>1.0.45</version>
+    <version>1.0.48</version>
     <authors>LunaSoft</authors>
     <owners>LunaSoft</owners>
     <description>LunaLink node-to-master communication and data synchronization library.</description>
+    <tags>iot scada lunasoft industrial-automation telemetry protocol</tags>
+    <projectUrl>https://github.com/lunasoft-llc/lunalink-examples</projectUrl>
     <readme>README.md</readme>
     <license type="file">LICENSE.txt</license>
     <dependencies>
