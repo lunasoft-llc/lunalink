@@ -100,21 +100,36 @@ public sealed class LunaLinkNodeTracker
             };
     }
 
-    private readonly ConcurrentDictionary<uint, TaskCompletionSource<bool>> _pendingWrites = new();
+    private readonly ConcurrentDictionary<uint, TaskCompletionSource<TagWriteAckMessage>> _pendingWrites = new();
 
     /// <summary>
     /// Sends a write command to a specific node and waits for the write acknowledgement.
     /// Returns true if the node confirmed success, false if it rejected the write.
     /// </summary>
     public async Task<bool> SendWriteCommandAsync(string nodeId, TagWriteCmdMessage cmd, CancellationToken ct = default)
+        => (await SendWriteCommandWithResultAsync(nodeId, cmd, ct)).Success;
+
+    public Task<TagWriteAckMessage> QueryWriteResultAsync(string nodeId, string commandId, CancellationToken ct = default)
+        => SendWriteCommandWithResultAsync(nodeId, new TagWriteCmdMessage
+        {
+            CommandId = commandId, QueryOnly = true, TagId = new byte[16]
+        }, ct);
+
+    private int _writeSequence;
+
+    public async Task<TagWriteAckMessage> SendWriteCommandWithResultAsync(string nodeId, TagWriteCmdMessage cmd, CancellationToken ct = default)
     {
+        cmd.CommandId ??= Guid.NewGuid().ToString("N");
+        if (!cmd.QueryOnly && cmd.ExpiresAtMs == 0)
+            cmd.ExpiresAtMs = DateTimeOffset.UtcNow.AddSeconds(30).ToUnixTimeMilliseconds();
+        cmd.SeqRef = unchecked((uint)Interlocked.Increment(ref _writeSequence));
         if (!_nodes.TryGetValue(nodeId, out var state) || !state.Connection.IsAlive)
         {
             _logger.LogWarning("LunaLinkNodeTracker: Cannot send write to node '{NodeId}' — not connected.", nodeId);
-            return false;
+            return new TagWriteAckMessage { CommandId = cmd.CommandId, Status = LunaLinkWriteStatus.Unknown };
         }
 
-        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tcs = new TaskCompletionSource<TagWriteAckMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pendingWrites[cmd.SeqRef] = tcs;
 
         try
@@ -126,7 +141,7 @@ public sealed class LunaLinkNodeTracker
             // Wait up to 5 seconds for the ack
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
-            var registration = timeoutCts.Token.Register(() => tcs.TrySetResult(false));
+            var registration = timeoutCts.Token.Register(() => tcs.TrySetResult(new TagWriteAckMessage { CommandId = cmd.CommandId, Status = LunaLinkWriteStatus.Unknown }));
             try
             {
                 return await tcs.Task;
@@ -150,7 +165,7 @@ public sealed class LunaLinkNodeTracker
     {
         if (_pendingWrites.TryGetValue(ack.SeqRef, out var tcs))
         {
-            tcs.TrySetResult(ack.Success);
+            tcs.TrySetResult(ack);
         }
     }
 
