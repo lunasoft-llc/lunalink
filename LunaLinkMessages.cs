@@ -83,6 +83,9 @@ public sealed class TagWriteCmdMessage
     [Key(2)] public byte[] ValueBytes { get; set; } = [];
     [Key(3)] public byte DataType { get; set; }
     [Key(4)] public string? TagName { get; set; }
+    [Key(5)] public string? CommandId { get; set; }
+    [Key(6)] public long ExpiresAtMs { get; set; }
+    [Key(7)] public bool QueryOnly { get; set; }
 }
 
 // ── TAG_WRITE_ACK (Node → Master) ─────────────────────────────────────
@@ -92,6 +95,8 @@ public sealed class TagWriteAckMessage
     [Key(0)] public uint SeqRef { get; set; }
     [Key(1)] public bool Success { get; set; }
     [Key(2)] public string? ErrorMessage { get; set; }
+    [Key(3)] public string? CommandId { get; set; }
+    [Key(4)] public LunaLinkWriteStatus Status { get; set; }
 }
 
 // ── HEARTBEAT (Node → Master) ─────────────────────────────────────────
@@ -177,3 +182,5 @@ public sealed class AckMessage
 {
     [Key(0)] public uint AckedSeq { get; set; }
 }
+
+public enum LunaLinkWriteStatus { Unknown, Succeeded, Failed, Expired }

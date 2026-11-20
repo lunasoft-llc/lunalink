@@ -26,7 +26,8 @@ public sealed class LunaLinkOptions
 
     // Client (Node mode) options
     public string? MasterHost { get; set; }
-    public string NodeId { get; set; } = Guid.NewGuid().ToString();
+    public string NodeId { get; set; } = "";
+    public string? CommandStatePath { get; set; }
     public string NodeName { get; set; } = Environment.MachineName;
     public int ReconnectDelaySeconds { get; set; } = 5;
     public int AckTimeoutSeconds { get; set; } = 5;

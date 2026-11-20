@@ -109,6 +109,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        InitializeNodeIdentity();
         await _outbox.InitializeAsync(stoppingToken);
         _logger.LogInformation("LunaLink Client started. Target: {Host}:{Port}", _options.MasterHost, _options.Port);
 
@@ -676,15 +677,76 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         File.Move(temp, path, true);
     }
 
+    private string CommandDatabasePath => _options.CommandStatePath ?? Path.Combine(
+        Environment.GetEnvironmentVariable("SCADA_DATA_DIR") ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LunaLink"), "commands.db");
+
+    private void InitializeNodeIdentity()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(CommandDatabasePath))!);
+        using var db = new Microsoft.Data.Sqlite.SqliteConnection(
+            new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = CommandDatabasePath }.ToString());
+        db.Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "CREATE TABLE IF NOT EXISTS identity(id TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, status INTEGER NOT NULL); INSERT INTO identity(id) SELECT lower(hex(randomblob(16))) WHERE NOT EXISTS(SELECT 1 FROM identity); SELECT id FROM identity LIMIT 1;";
+        var persistedId = (string)command.ExecuteScalar()!;
+        if (string.IsNullOrWhiteSpace(_options.NodeId)) _options.NodeId = persistedId;
+    }
+
     private async Task HandleWriteCommand(TagWriteCmdMessage cmd, CancellationToken ct)
     {
-        var tagId = LunaLinkSerializer.BytesToGuid(cmd.TagId);
-        var value = LunaLinkValueEncoder.Decode(cmd.ValueBytes, (LunaLinkDataType)cmd.DataType);
+        var tagId = cmd.QueryOnly ? Guid.Empty : LunaLinkSerializer.BytesToGuid(cmd.TagId);
+        var value = cmd.QueryOnly ? null : LunaLinkValueEncoder.Decode(cmd.ValueBytes, (LunaLinkDataType)cmd.DataType);
 
         _logger.LogInformation("LunaLink Client: Routing write command for tag {TagId}...", tagId);
 
-        bool success = await _callback.WriteTagAsync(tagId, cmd.TagName, value, ct);
-        string? error = success ? null : "Write failed at connector or tag not found.";
+        var status = LunaLinkWriteStatus.Unknown;
+        string? error = null;
+        if (string.IsNullOrWhiteSpace(cmd.CommandId))
+        {
+            status = await _callback.WriteTagAsync(tagId, cmd.TagName, value, ct)
+                ? LunaLinkWriteStatus.Succeeded : LunaLinkWriteStatus.Failed;
+        }
+        else
+        {
+            await using var db = new Microsoft.Data.Sqlite.SqliteConnection(
+                new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = CommandDatabasePath }.ToString());
+            await db.OpenAsync(ct);
+            using var transaction = db.BeginTransaction(deferred: false);
+            using var read = db.CreateCommand();
+            read.Transaction = transaction;
+            read.CommandText = "SELECT status FROM commands WHERE id=$id";
+            read.Parameters.AddWithValue("$id", cmd.CommandId);
+            var saved = await read.ExecuteScalarAsync(ct);
+            if (saved != null) status = (LunaLinkWriteStatus)Convert.ToInt32(saved);
+            else if (!cmd.QueryOnly)
+            {
+                status = cmd.ExpiresAtMs <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                    ? LunaLinkWriteStatus.Expired : LunaLinkWriteStatus.Unknown;
+                read.CommandText = "INSERT INTO commands(id,status) VALUES($id,$status)";
+                read.Parameters.AddWithValue("$status", (int)status);
+                await read.ExecuteNonQueryAsync(ct);
+            }
+            transaction.Commit();
+            if (saved == null && !cmd.QueryOnly && status == LunaLinkWriteStatus.Unknown)
+            {
+                try
+                {
+                    status = await _callback.WriteTagAsync(tagId, cmd.TagName, value, ct)
+                        ? LunaLinkWriteStatus.Succeeded : LunaLinkWriteStatus.Failed;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Write command {CommandId} outcome is unknown", cmd.CommandId);
+                }
+                read.Transaction = null;
+                read.CommandText = "UPDATE commands SET status=$status WHERE id=$id";
+                read.Parameters["$status"].Value = (int)status;
+                await read.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+        }
+        bool success = status == LunaLinkWriteStatus.Succeeded;
+        if (!success) error = status.ToString();
 
         // Respond with ACK
         if (_connection?.IsAlive == true)
@@ -692,6 +754,8 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             var (payload, flags) = LunaLinkSerializer.Serialize(new TagWriteAckMessage
             {
                 SeqRef = cmd.SeqRef,
+                CommandId = cmd.CommandId,
+                Status = status,
                 Success = success,
                 ErrorMessage = error
             });
