@@ -1,0 +1,44 @@
+name: Publish NuGet
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    environment: nuget
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Restore
+        run: dotnet restore LunaLink.csproj --source https://api.nuget.org/v3/index.json
+      - name: Restore tests
+        run: dotnet restore tests/LunaLink.Tests/LunaLink.Tests.csproj --source https://api.nuget.org/v3/index.json
+      - name: Test
+        run: dotnet test tests/LunaLink.Tests/LunaLink.Tests.csproj --no-restore
+      - name: Pack obfuscated release
+        run: dotnet pack LunaLink.csproj -c Release --no-restore /p:NuspecFile=LunaLink.nuspec -o artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nuget-package
+          path: artifacts/*.nupkg
+      - name: NuGet login
+        uses: NuGet/login@v1
+        id: login
+        with:
+          user: ${{ secrets.NUGET_USER }}
+      - name: Publish
+        shell: pwsh
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push "artifacts/*.nupkg" --api-key "$env:NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+          if ($LASTEXITCODE -ne 0) { throw "NuGet push failed." }

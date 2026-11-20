@@ -2,7 +2,7 @@
 <package>
   <metadata>
     <id>LunaLink</id>
-    <version>1.0.52</version>
+    <version>1.0.53</version>
     <authors>LunaSoft</authors>
     <owners>LunaSoft</owners>
     <description>LunaLink node-to-master communication and data synchronization library.</description>
@@ -13,7 +13,7 @@
     <license type="file">LICENSE.txt</license>
     <dependencies>
       <group targetFramework="net10.0">
-        <dependency id="MessagePack" version="3.1.7" />
+        <dependency id="MessagePack" version="3.1.9" />
         <dependency id="K4os.Compression.LZ4" version="1.3.8" />
         <dependency id="Microsoft.Data.Sqlite" version="10.0.5" />
         <dependency id="SQLitePCLRaw.lib.e_sqlite3" version="3.50.3" />
