@@ -204,7 +204,8 @@ When a node is offline, tag batches are stored in SQLite. Confirmed batches are 
 | `UseTls` | `false` | Both | Enables TLS transport |
 | `AuthToken` | `null` | Both | Shared authentication token |
 | `MasterHost` | `null` | Node | Master hostname or IP address |
-| `NodeId` | generated GUID | Node | Stable unique node identity |
+| `NodeId` | persisted generated ID | Node | Explicit identity, or an automatically generated identity retained across restarts |
+| `CommandStatePath` | `null` | Node | SQLite file for node identity and write results. Defaults to `commands.db` under `SCADA_DATA_DIR`, or local application data / `LunaLink` |
 | `NodeName` | machine name | Node | Human-readable node name |
 | `ReconnectDelaySeconds` | `5` | Node | Initial reconnect delay |
 | `MaxRetryDelaySeconds` | `60` | Node | Maximum reconnect delay |
@@ -271,6 +272,36 @@ The protocol also supports:
 - node heartbeat and health telemetry;
 - ordered history synchronization;
 - live client reconfiguration.
+
+## Remote write recovery
+
+`LunaLinkNodeTracker.SendWriteCommandWithResultAsync` returns a `TagWriteAckMessage` with a `CommandId` and a `Status` of `Succeeded`, `Failed`, `Expired`, or `Unknown`. The existing `SendWriteCommandAsync` returns `true` when the node confirms success.
+
+The master assigns a command ID when omitted and defaults `ExpiresAtMs` to 30 seconds after sending. Set an explicit Unix timestamp in milliseconds to choose another deadline. A node rejects a previously unseen command whose deadline has passed.
+
+```csharp
+var commandId = Guid.NewGuid().ToString("N");
+var command = new TagWriteCmdMessage
+{
+    CommandId = commandId,
+    TagId = LunaLinkSerializer.GuidToBytes(tagId),
+    DataType = (byte)LunaLinkDataType.Bool,
+    ValueBytes = LunaLinkValueEncoder.Encode(true, LunaLinkDataType.Bool),
+    ExpiresAtMs = DateTimeOffset.UtcNow.AddSeconds(30).ToUnixTimeMilliseconds()
+};
+var result = await tracker.SendWriteCommandWithResultAsync(nodeId, command, ct);
+
+// After reconnecting, query the original command without executing it again.
+var recovered = await tracker.QueryWriteResultAsync(nodeId, commandId, ct);
+```
+
+The node records `Unknown` in SQLite before invoking the write callback and saves the final result afterward. Receiving the same command ID returns its stored status. Preserve the command ID on the master when recovery must survive a master restart.
+
+`Unknown` can mean an unavailable node, an acknowledgement timeout, an unrecognized command ID, or an interrupted execution whose result could not be persisted. Resolve an unknown outcome through device feedback before issuing another command. The master waits five seconds for a write acknowledgement and performs no automatic command retry.
+
+Keep the node's command database across restarts. Each node instance should have its own `CommandStatePath`. This database also holds the automatically generated node identity. Explicitly configured `NodeId` values take precedence.
+
+Command recovery requires upgraded master and node versions. Legacy commands without a command ID follow the existing callback path. The current nine reliability tests cover outbox and inbox behavior. Disconnect-after-execution and restart recovery acceptance tests are still pending.
 
 ## Reliability guarantees
 
