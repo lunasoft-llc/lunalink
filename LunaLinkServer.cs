@@ -63,43 +63,57 @@ public sealed class LunaLinkServer : BackgroundService
         }
     }
 
+    /// <summary>Number of client connections currently being served.</summary>
+    internal int ActiveConnectionCount => Volatile.Read(ref _activeConnections);
+    private int _activeConnections;
+
     private async Task HandleClientAsync(TcpClient tcpClient, CancellationToken ct)
     {
+        Interlocked.Increment(ref _activeConnections);
         var remote = tcpClient.Client.RemoteEndPoint?.ToString() ?? "unknown";
         _logger.LogInformation("LunaLink: Incoming connection from {Remote}", remote);
 
-        Stream stream = tcpClient.GetStream();
-
-        // TLS upgrade (optional)
-        if (_options.UseTls)
-        {
-            if (_options.Certificate == null)
-                throw new InvalidOperationException("TLS is enabled but no LunaLink server certificate is configured.");
-
-            var sslStream = new SslStream(stream, false, ValidateClientCertificate);
-            await sslStream.AuthenticateAsServerAsync(
-                new SslServerAuthenticationOptions
-                {
-                    ServerCertificate = _options.Certificate,
-                    ClientCertificateRequired = _options.ClientCertificateRequired,
-                    EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls13
-                }, ct);
-            stream = sslStream;
-        }
-
-        var conn = new LunaLinkConnection(stream, remote, _logger);
-        conn.FrameReceived += frame => OnFrameReceived(conn, frame, ct);
-        conn.Disconnected += () => OnNodeDisconnected(conn);
-        conn.Start();
-
-        // Keep alive until connection drops
+        LunaLinkConnection? conn = null;
         try
         {
-            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            Stream stream = tcpClient.GetStream();
+
+            // TLS upgrade (optional)
+            if (_options.UseTls)
+            {
+                if (_options.Certificate == null)
+                    throw new InvalidOperationException("TLS is enabled but no LunaLink server certificate is configured.");
+
+                var sslStream = new SslStream(stream, false, ValidateClientCertificate);
+                await sslStream.AuthenticateAsServerAsync(
+                    new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _options.Certificate,
+                        ClientCertificateRequired = _options.ClientCertificateRequired,
+                        EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls13
+                    }, ct);
+                stream = sslStream;
+            }
+
+            conn = new LunaLinkConnection(stream, remote, _logger);
+            var connection = conn;
+            connection.FrameReceived += frame => OnFrameReceived(connection, frame, ct);
+            connection.Disconnected += () => OnNodeDisconnected(connection);
+            connection.Start();
+
+            // Serve until the connection drops or the server stops.
+            await connection.Completion.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "LunaLink [{Remote}]: Connection setup failed.", remote);
         }
         finally
         {
-            await conn.DisposeAsync();
+            if (conn != null) await conn.DisposeAsync();
+            tcpClient.Dispose();
+            Interlocked.Decrement(ref _activeConnections);
         }
     }
 

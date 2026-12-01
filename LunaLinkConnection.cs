@@ -23,10 +23,15 @@ public sealed class LunaLinkConnection : IAsyncDisposable
     private readonly SemaphoreSlim _pendingAcksLock = new(1, 1);
     private uint _sequenceNumber;
     private readonly CancellationTokenSource _cts = new();
+    private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _disconnected;
 
     public string RemoteEndpoint { get; }
     public string? NodeId { get; set; }
-    public bool IsAlive { get; private set; } = true;
+    public bool IsAlive => Volatile.Read(ref _disconnected) == 0;
+
+    /// <summary>Completes once the connection has been closed for any reason.</summary>
+    public Task Completion => _closed.Task;
 
     public event Func<LunaLinkFrame, Task>? FrameReceived;
     public event Action? Disconnected;
@@ -193,11 +198,11 @@ public sealed class LunaLinkConnection : IAsyncDisposable
 
     private void MarkDisconnected()
     {
-        if (!IsAlive) return;
-        IsAlive = false;
-        _cts.Cancel();
+        if (Interlocked.Exchange(ref _disconnected, 1) != 0) return;
+        try { _cts.Cancel(); } catch (ObjectDisposedException) { }
         try { _stream.Close(); } catch { }
-        Disconnected?.Invoke();
+        try { Disconnected?.Invoke(); }
+        finally { _closed.TrySetResult(); }
     }
 
     private static async Task ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)
@@ -213,7 +218,7 @@ public sealed class LunaLinkConnection : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        _cts.Cancel();
+        MarkDisconnected();
         _sendQueue.Writer.TryComplete();
         await _stream.DisposeAsync();
         _cts.Dispose();
