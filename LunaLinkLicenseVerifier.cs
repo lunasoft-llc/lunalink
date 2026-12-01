@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -53,8 +54,7 @@ Z7qVtTrh9B5/dRl2QCt9vK3+DgnZG6U4skABQXFNUsIHcCJ3ysNAwczpJWn6NvZ
             var root = doc.RootElement;
 
             product = root.GetProperty("prod").GetString() ?? "";
-            var expStr = root.GetProperty("exp").GetString() ?? "";
-            expiration = DateTime.Parse(expStr);
+            expiration = ParseExpiration(root.GetProperty("exp").GetString() ?? "");
 
             return true;
         }
@@ -63,4 +63,10 @@ Z7qVtTrh9B5/dRl2QCt9vK3+DgnZG6U4skABQXFNUsIHcCJ3ysNAwczpJWn6NvZ
             return false;
         }
     }
+
+    // The expiry is compared against DateTime.UtcNow, so it must be parsed independently of the
+    // machine culture (e.g. az-AZ or ru-RU swap day and month) and normalised to UTC.
+    internal static DateTime ParseExpiration(string value) =>
+        DateTime.Parse(value, CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
 }
