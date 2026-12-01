@@ -4,7 +4,7 @@
 |---|---|
 | Protocol version | 1 |
 | Document revision | 1.1 (2026-12-01): capability negotiation |
-| Reference implementation | `LunaLink` .NET library 1.0.54 and later |
+| Reference implementation | `LunaLink` .NET library 1.1.0 and later (capability negotiation requires 1.1.0) |
 | Status | Describes the protocol as implemented. Sections marked *informative* are guidance, everything else is normative. |
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be interpreted as described in RFC 2119.
