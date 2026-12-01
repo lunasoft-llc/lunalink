@@ -24,7 +24,7 @@ public sealed class ServerIntegrationTests : IAsyncLifetime
         _tracker = new LunaLinkNodeTracker(NullLogger<LunaLinkNodeTracker>.Instance);
         _server = new LunaLinkServer(
             NullLogger<LunaLinkServer>.Instance,
-            Options.Create(new LunaLinkOptions { Port = _port, AuthToken = Token }),
+            Options.Create(new LunaLinkOptions { Port = _port, AuthToken = Token, HandshakeTimeoutSeconds = 2 }),
             _tracker,
             _callback);
         await _server.StartAsync(CancellationToken.None);
@@ -117,6 +117,27 @@ public sealed class ServerIntegrationTests : IAsyncLifetime
         await node.SendAsync(LunaLinkMessageType.SnapshotReq, new SnapshotReqMessage());
 
         (await node.ReceiveAsync(LunaLinkMessageType.SnapshotResp)).Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task Server_DropsConnectionThatNeverSendsHello()
+    {
+        await using var idle = await TestNode.ConnectAsync(_port);
+
+        await idle.Connection.Completion.WaitAsync(TimeSpan.FromSeconds(6));
+        await WaitUntilAsync(() => _server.ActiveConnectionCount == 0, "idle connection was not released");
+    }
+
+    [Fact]
+    public async Task Server_KeepsAuthenticatedConnectionPastHandshakeTimeout()
+    {
+        await using var node = await TestNode.ConnectAsync(_port);
+        (await node.HelloAsync("node-a", Token)).Accepted.Should().BeTrue();
+
+        await Task.Delay(TimeSpan.FromSeconds(3));
+
+        node.Connection.IsAlive.Should().BeTrue();
+        _tracker.GetNode("node-a").Should().NotBeNull();
     }
 
     internal static int GetFreePort()

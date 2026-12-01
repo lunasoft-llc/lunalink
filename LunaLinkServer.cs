@@ -74,6 +74,7 @@ public sealed class LunaLinkServer : BackgroundService
         _logger.LogInformation("LunaLink: Incoming connection from {Remote}", remote);
 
         LunaLinkConnection? conn = null;
+        var handshakeTimeout = TimeSpan.FromSeconds(Math.Max(1, _options.HandshakeTimeoutSeconds));
         try
         {
             Stream stream = tcpClient.GetStream();
@@ -85,13 +86,15 @@ public sealed class LunaLinkServer : BackgroundService
                     throw new InvalidOperationException("TLS is enabled but no LunaLink server certificate is configured.");
 
                 var sslStream = new SslStream(stream, false, ValidateClientCertificate);
+                using var tlsTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                tlsTimeout.CancelAfter(handshakeTimeout);
                 await sslStream.AuthenticateAsServerAsync(
                     new SslServerAuthenticationOptions
                     {
                         ServerCertificate = _options.Certificate,
                         ClientCertificateRequired = _options.ClientCertificateRequired,
                         EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls13
-                    }, ct);
+                    }, tlsTimeout.Token);
                 stream = sslStream;
             }
 
@@ -100,6 +103,15 @@ public sealed class LunaLinkServer : BackgroundService
             connection.FrameReceived += frame => OnFrameReceived(connection, frame, ct);
             connection.Disconnected += () => OnNodeDisconnected(connection);
             connection.Start();
+
+            // A peer that never completes Hello is dropped instead of holding the socket forever.
+            var first = await Task.WhenAny(connection.Completion, Task.Delay(handshakeTimeout, ct));
+            if (first != connection.Completion && !ct.IsCancellationRequested && connection.NodeId == null)
+            {
+                _logger.LogWarning("LunaLink [{Remote}]: No valid Hello within {Timeout}s. Disconnecting.",
+                    remote, handshakeTimeout.TotalSeconds);
+                await connection.CloseAsync(TimeSpan.Zero);
+            }
 
             // Serve until the connection drops or the server stops.
             await connection.Completion.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
