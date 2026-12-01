@@ -18,6 +18,9 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Verify nuspec matches csproj
+        shell: pwsh
+        run: ./build/Verify-NuspecDependencies.ps1
       - name: Restore
         run: dotnet restore LunaLink.csproj --source https://api.nuget.org/v3/index.json
       - name: Restore tests
