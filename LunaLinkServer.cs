@@ -121,6 +121,17 @@ public sealed class LunaLinkServer : BackgroundService
     {
         try
         {
+            // Until a node has completed Hello (and passed the token check) it may only
+            // introduce itself or ping. Everything else would expose master data or state
+            // to an unauthenticated peer.
+            if (conn.NodeId == null &&
+                frame.MessageType is not (LunaLinkMessageType.Hello or LunaLinkMessageType.Ping))
+            {
+                _logger.LogWarning("LunaLink [{Remote}]: Ignoring {Type} received before Hello.",
+                    conn.RemoteEndpoint, frame.MessageType);
+                return;
+            }
+
             switch (frame.MessageType)
             {
                 case LunaLinkMessageType.Hello:
@@ -183,16 +194,24 @@ public sealed class LunaLinkServer : BackgroundService
         var hello = LunaLinkSerializer.Deserialize<HelloMessage>(frame.Payload, frame.Flags);
         _logger.LogInformation("LunaLink: Node '{Name}' ({NodeId}) connected", hello.NodeName, hello.NodeId);
 
-        // Validate Token if configured on server
-        if (!string.IsNullOrEmpty(_options.AuthToken) && hello.AuthToken != _options.AuthToken)
+        string? rejectReason = null;
+        if (!string.IsNullOrEmpty(_options.AuthToken) && !TokenMatches(hello.AuthToken, _options.AuthToken))
+            rejectReason = "Invalid authentication token.";
+        else if (string.IsNullOrWhiteSpace(hello.NodeId))
+            rejectReason = "Node identity is required.";
+
+        if (rejectReason != null)
         {
-            _logger.LogWarning("LunaLink: Connection from node '{Name}' rejected due to invalid authentication token.", hello.NodeName);
+            _logger.LogWarning("LunaLink: Connection from node '{Name}' at {Remote} rejected: {Reason}",
+                hello.NodeName, conn.RemoteEndpoint, rejectReason);
             var (errPayload, errFlags) = LunaLinkSerializer.Serialize(new HelloAckMessage
             {
                 Accepted = false,
-                RejectReason = "Invalid authentication token."
+                RejectReason = rejectReason
             });
             await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.HelloAck, errPayload, errFlags), ct);
+            // Deliver the rejection, then drop the peer so it cannot keep the socket open.
+            await conn.CloseAsync(TimeSpan.FromSeconds(2));
             return;
         }
 
@@ -388,6 +407,14 @@ public sealed class LunaLinkServer : BackgroundService
                 _logger.LogInformation("LunaLink: Superseded connection for node '{NodeId}' from {Remote} closed.", conn.NodeId, conn.RemoteEndpoint);
         }
     }
+
+    // Constant-time comparison so response timing does not leak how much of the token matched.
+    // Hashing first gives fixed-length inputs, so the token length is not leaked either.
+    private static bool TokenMatches(string? presented, string expected) =>
+        presented != null &&
+        System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(presented)),
+            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(expected)));
 
     private bool ValidateClientCertificate(object sender, X509Certificate? cert, X509Chain? chain, SslPolicyErrors errors)
     {
