@@ -17,6 +17,12 @@ public sealed class LunaLinkOptions
     public string? AuthToken { get; set; }
     public bool ClientCertificateRequired { get; set; } = false;
 
+    /// <summary>
+    /// Server: time a new connection has to finish the TLS handshake and then send a valid Hello.
+    /// Connections that stay silent longer are closed so idle sockets cannot exhaust the master.
+    /// </summary>
+    public int HandshakeTimeoutSeconds { get; set; } = 10;
+
     // Licensing Options
     public string? LicenseKey { get; set; }
 
