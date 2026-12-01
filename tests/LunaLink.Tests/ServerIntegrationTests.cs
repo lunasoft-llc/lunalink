@@ -171,6 +171,32 @@ public sealed class ServerIntegrationTests : IAsyncLifetime
     }
 }
 
+public sealed class ConnectionTests
+{
+    [Fact]
+    public async Task SendAwaitingAck_FailsImmediatelyWhenPeerCloses()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+        var peer = await listener.AcceptTcpClientAsync();
+        listener.Stop();
+
+        await using var conn = new LunaLinkConnection(client.GetStream(), "peer", NullLogger.Instance);
+        conn.Start();
+        var (payload, _) = LunaLinkSerializer.Serialize(new PingMessage());
+        var send = conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.Ping, payload, LunaLinkFlags.RequiresAck));
+
+        await Task.Delay(200);
+        peer.Dispose();
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await send.Invoking(t => t).Should().ThrowAsync<IOException>();
+        sw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(2), "waiters must not sit out the 3s ACK timeout");
+    }
+}
+
 /// <summary>A minimal raw protocol client used to drive the server in tests.</summary>
 internal sealed class TestNode : IAsyncDisposable
 {
