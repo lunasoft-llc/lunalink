@@ -155,7 +155,11 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             stream = ssl;
         }
 
-        _connection = new LunaLinkConnection(stream, _options.MasterHost!, _logger);
+        _connection = new LunaLinkConnection(stream, _options.MasterHost!, _logger)
+        {
+            MaxReceivePayloadBytes = Math.Clamp(_options.MaxReceivePayloadBytes,
+                LunaLinkCapabilities.MinMaxPayloadBytes, LunaLinkFrame.MaxPayloadSize)
+        };
         _connectedAt = DateTimeOffset.UtcNow;
         if (_hasConnected) Interlocked.Increment(ref _reconnectCount);
         _hasConnected = true;
@@ -186,7 +190,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             NodeId = _options.NodeId,
             NodeName = _options.NodeName,
             Version = typeof(LunaLinkClient).Assembly.GetName().Version?.ToString() ?? "1.0.0",
-            Capabilities = ["tag-delta", "heartbeat", "snapshot", "write", "history-sync-v1"],
+            Capabilities = LunaLinkCapabilities.BuildNodeCapabilities(_options),
             TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             AuthToken = _options.AuthToken
         });
@@ -471,6 +475,10 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                 {
                     _registered = true;
                     _logger.LogInformation("LunaLink Client: Registered as '{NodeId}' with master.", ack.AssignedNodeId);
+                    if (LunaLinkCapabilities.RequestsRestrictions(_options) &&
+                        !ack.Capabilities.Contains(LunaLinkCapabilities.NegotiationV1))
+                        _logger.LogWarning(
+                            "LunaLink Client: Master does not support capability negotiation; it may send compressed or larger frames than requested.");
                     _ = Task.Run(() => ReplayOutboxAsync(ct), CancellationToken.None);
                     if (_options.HistorySyncMode == LunaLinkHistorySyncMode.Parallel)
                         _ = Task.Run(() => SyncHistoryAsync(ct), CancellationToken.None);

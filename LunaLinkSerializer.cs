@@ -12,11 +12,18 @@ public static class LunaLinkSerializer
 {
     private const int CompressionThreshold = 256;
 
-    public static (byte[] payload, LunaLinkFlags flags) Serialize<T>(T message, bool forceCompress = false)
+    public static (byte[] payload, LunaLinkFlags flags) Serialize<T>(T message, bool forceCompress = false) =>
+        Serialize(message, allowCompression: true, forceCompress);
+
+    /// <summary>Serializes for a specific peer; never compresses when the peer cannot decompress.</summary>
+    public static (byte[] payload, LunaLinkFlags flags) Serialize<T>(T message, LunaLinkPeerCapabilities peer) =>
+        Serialize(message, peer.AllowCompression, forceCompress: false);
+
+    private static (byte[] payload, LunaLinkFlags flags) Serialize<T>(T message, bool allowCompression, bool forceCompress)
     {
         var raw = MessagePackSerializer.Serialize(message);
 
-        if (forceCompress || raw.Length >= CompressionThreshold)
+        if (allowCompression && (forceCompress || raw.Length >= CompressionThreshold))
         {
             var compressed = LZ4Pickler.Pickle(raw);
             if (compressed.Length < raw.Length)
