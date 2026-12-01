@@ -701,9 +701,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         File.Move(temp, path, true);
     }
 
-    private string CommandDatabasePath => _options.CommandStatePath ?? Path.Combine(
-        Environment.GetEnvironmentVariable("SCADA_DATA_DIR") ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LunaLink"), "commands.db");
+    private string CommandDatabasePath => _options.CommandStatePath ?? LunaLinkPaths.DataFile("commands.db");
 
     private void InitializeNodeIdentity()
     {
@@ -974,8 +972,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
     {
         try
         {
-            var dataDir = Environment.GetEnvironmentVariable("SCADA_DATA_DIR") ?? 
-                          Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LunaLink");
+            var dataDir = LunaLinkPaths.DataDirectory;
             var cachePath = Path.Combine(dataDir, "license.cache");
 
             if (!File.Exists(cachePath))
@@ -1022,8 +1019,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
         try
         {
-            var dataDir = Environment.GetEnvironmentVariable("SCADA_DATA_DIR") ?? 
-                          Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LunaLink");
+            var dataDir = LunaLinkPaths.DataDirectory;
             
             Directory.CreateDirectory(dataDir);
             var cachePath = Path.Combine(dataDir, "license.cache");
@@ -1053,8 +1049,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
     {
         try
         {
-            var dataDir = Environment.GetEnvironmentVariable("SCADA_DATA_DIR") ?? 
-                          Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LunaLink");
+            var dataDir = LunaLinkPaths.DataDirectory;
             var cachePath = Path.Combine(dataDir, "license.cache");
 
             if (File.Exists(cachePath))
