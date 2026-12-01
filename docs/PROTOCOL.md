@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Protocol version | 1 |
-| Document revision | 1.0 (2026-12-01) |
+| Document revision | 1.1 (2026-12-01): capability negotiation |
 | Reference implementation | `LunaLink` .NET library 1.0.54 and later |
 | Status | Describes the protocol as implemented. Sections marked *informative* are guidance, everything else is normative. |
 
@@ -158,7 +158,8 @@ Sender rules (reference implementation):
 
 - The sender compresses only when the uncompressed payload is at least **256 bytes** and the compressed container is strictly smaller. Payloads under 256 bytes are never compressed.
 - Compression is optional for the sender. A sender MAY always send uncompressed payloads.
-- A receiver MUST be able to decompress any payload with the `Compressed` flag. There is currently no way to opt out (see section 15).
+- A master MUST NOT send compressed frames to a node that negotiated `no-compression` (section 6.4).
+- A receiver that did not negotiate `no-compression` MUST be able to decompress any payload with the `Compressed` flag.
 
 ## 5. Common data types
 
@@ -248,7 +249,8 @@ Node                                              Master
 3. The master validates `Hello`:
    - If the master has an auth token configured and `Hello.AuthToken` does not match it, the master sends `HelloAck` with `Accepted = false` and a `RejectReason`, then closes the connection.
    - If `NodeId` is empty or whitespace, the master rejects it the same way.
-   - Otherwise the master registers the node and sends `HelloAck` with `Accepted = true`.
+   - If `Capabilities` contains a malformed restriction (section 6.4), the master rejects it the same way.
+   - Otherwise the master applies the negotiated capabilities, registers the node and sends `HelloAck` with `Accepted = true`.
 4. The session is **established** once the node receives `HelloAck` with `Accepted = true`.
 
 The master MUST complete the TLS handshake and receive a valid `Hello` within the handshake timeout (default 10 seconds), otherwise it closes the connection.
@@ -261,7 +263,37 @@ Before a successful `Hello`, the master only processes `Hello` and `Ping`. All o
 
 If a `Hello` arrives with a NodeId that is already registered on another connection, the master registers the new connection and closes the previous one ("newest wins"). This covers the common case where a node reconnects before the master has noticed that the old TCP connection is dead.
 
-### 6.4 After establishment (reference node behaviour, informative)
+### 6.4 Capability negotiation
+
+A node describes what it can **receive** in `Hello.Capabilities` (section 7.1). The master answers with the capabilities it will honour in `HelloAck.Capabilities` (section 7.2). Negotiation only restricts what the master sends to the node. It does not change what the node may send.
+
+Tokens are compared case-insensitively. A master MUST ignore tokens it does not know, so informative tokens and tokens from newer nodes never break the handshake.
+
+| Token | Sent by | Meaning |
+|---|---|---|
+| `caps-v1` | Master | The master understands and honours the tokens in this table. |
+| `no-compression` | Node | The master MUST NOT set the `Compressed` flag on any frame to this node. |
+| `max-payload=<n>` | Node | The master MUST NOT send a frame whose payload exceeds `n` bytes to this node. `n` is a decimal integer of at least 512. Values above 4 194 304 are treated as 4 194 304. If the token appears more than once, the smallest value applies. |
+
+Rules:
+
+1. A malformed `max-payload` token (not a plain decimal number, or below 512) MUST cause the master to reject the `Hello`. The rejection itself is sent uncompressed and fits in 512 bytes.
+2. The master MUST apply the negotiated restrictions before it registers the node, so that no frame, including a broadcast, reaches the node in a form it cannot read.
+3. In `HelloAck`, the master returns `caps-v1` followed by every restriction it applied, with `max-payload` carrying the effective value. Example: `["caps-v1", "no-compression", "max-payload=1024"]`.
+4. A master that predates negotiation returns no `Capabilities` field, which decodes as an empty array. A node that requested restrictions and does not find `caps-v1` in `HelloAck` MUST assume the master may send compressed frames up to 4 MiB. It SHOULD close the connection if it cannot handle them.
+
+How the master stays within `max-payload`:
+
+| Message | Behaviour |
+|---|---|
+| `SnapshotResp` | Split into several `SnapshotResp` frames. Each is self-contained; the node applies them in turn. |
+| Master → node `TagDelta` | Split into several `TagDelta` frames. |
+| `TagWriteCmd` | Not sent. The master reports the write as `Failed` to its application. |
+| Acks, `HelloAck`, `HeartbeatAck`, `Pong` | Always fit: their text fields are limited to 200 characters. |
+
+A single tag value whose encoding cannot fit in the limit is omitted from `SnapshotResp` and broadcasts, and the master logs a warning.
+
+### 6.5 After establishment (reference node behaviour, informative)
 
 After `HelloAck`, the reference node:
 
@@ -304,7 +336,7 @@ A receiver MUST ignore frames with an unknown MessageType.
 | 0 | NodeId | str | `""` | Stable node identity. MUST NOT be empty. |
 | 1 | NodeName | str | `""` | Human-readable name |
 | 2 | Version | str | `""` | Node software version, informative |
-| 3 | Capabilities | array of str | `[]` | Informative. Reference node sends `tag-delta`, `heartbeat`, `snapshot`, `write`, `history-sync-v1`. The master does not currently evaluate this field. |
+| 3 | Capabilities | array of str | `[]` | Receive restrictions (`no-compression`, `max-payload=<n>`, section 6.4) and informative feature tokens. Reference node always sends `tag-delta`, `heartbeat`, `snapshot`, `write`, `history-sync-v1`. |
 | 4 | TimestampMs | int64 | 0 | Node clock at send time |
 | 5 | AuthToken | str / nil | nil | Shared secret, see section 11 |
 
@@ -317,6 +349,7 @@ A receiver MUST ignore frames with an unknown MessageType.
 | 2 | HeartbeatIntervalSeconds | int32 | 5 | Interval at which the node SHOULD send `Heartbeat` |
 | 3 | Accepted | bool | false | Whether the session is established |
 | 4 | RejectReason | str / nil | nil | Set when `Accepted = false` |
+| 5 | Capabilities | array of str | `[]` | Capabilities the master honours for this node, starting with `caps-v1` (section 6.4). Empty from masters without negotiation support. |
 
 ### 7.3 TagDelta (`0x03`)
 
@@ -412,7 +445,7 @@ All fields are informative telemetry for the master's monitoring. A node MAY lea
 | 0 | Tags | array of TagDeltaItem | `[]` | Current values held by the master |
 | 1 | ServerTimeMs | int64 | 0 | Master clock |
 
-This response can be large and is usually compressed.
+This response can be large and is usually compressed. The master MAY split one snapshot into several `SnapshotResp` frames, and does so whenever the snapshot would exceed the node's payload limit (section 6.4). A node MUST apply every `SnapshotResp` it receives. The reference node does not wait for a final frame, because each frame carries complete tag values.
 
 ### 7.11 Subscribe (`0x0A`)
 
@@ -527,6 +560,7 @@ If a node restarts with a lower NodeSequence than it used before, the master cla
 3. The stored state MUST survive restarts, so that a command retried after a reconnect is not executed twice.
 4. `QueryOnly = true` asks for the stored status of `CommandId` without executing anything. If the node has no record, it answers `Unknown`.
 5. The master waits up to 5 seconds for `TagWriteAck`. Without an answer it reports `Unknown` to its application, which MAY later use `QueryOnly` to learn the outcome.
+6. If the command does not fit the node's negotiated payload limit (section 6.4), the master does not send it and reports `Failed`.
 
 If `CommandId` is nil, the node executes the write without idempotency protection. The reference master never sends such commands.
 
@@ -561,8 +595,8 @@ Reference node modes (`HistorySyncMode`), node-local configuration:
 
 | Item | Value | Configurable (reference) |
 |---|---|---|
-| Max payload size | 4 MiB (after compression) | No |
-| Compression threshold | 256 bytes | No |
+| Max payload size | 4 MiB (after compression) | Per node, down to 512 bytes, via `max-payload` (section 6.4) |
+| Compression threshold | 256 bytes | Per node, off via `no-compression` (section 6.4) |
 | Master handshake timeout (TLS + Hello) | 10 s | `HandshakeTimeoutSeconds` |
 | Heartbeat interval | 5 s | Sent in `HelloAck` |
 | Transport `Ack` timeout | 3 s | No |
@@ -599,7 +633,8 @@ This section helps implement a LunaLink **node** on microcontrollers such as ESP
 |---|---|---|
 | TCP client, frame codec, CRC16 | Yes | |
 | MessagePack encode and decode | Yes | Only arrays, no maps. Libraries such as `mpack` or `cmp` work well. |
-| LZ4 block **decompression** | Yes | The master compresses any response of 256 bytes or more. The decoder is about 1 KB of code. |
+| LZ4 block **decompression** | No, if `no-compression` is negotiated | Send `no-compression` in `Hello` and check for `caps-v1` in `HelloAck`. Against an older master the decoder (about 1 KB of code) is required. |
+| `max-payload` | Recommended | Set it to the receive buffer size. The master then splits snapshots and broadcasts to fit. |
 | LZ4 compression | No | Always sending uncompressed payloads is valid. |
 | `Hello` / `HelloAck` | Yes | |
 | `TagDelta` / `TagDeltaAck` with durable NodeSequence | Yes | See 14.3 |
@@ -632,7 +667,8 @@ This costs one flash write every K batches and never reuses a sequence number. V
 
 ### 14.4 Memory sizing
 
-- Size the receive buffer for the largest frame the node will accept. Without `SnapshotReq`, master → node frames are small (acks and write commands), typically under 512 bytes.
+- Choose a receive buffer size, then announce it with `max-payload=<n>` (frame size is `n + 17`). The master keeps every frame to this node within it.
+- Without `SnapshotReq`, master → node frames are small (acks and write commands), typically under 512 bytes.
 - `TagDeltaItem` with a 4-byte value and no name encodes to about 40 bytes. A 1 KB payload carries about 25 values.
 - Keep batches small and send them stop-and-wait, as in section 8.1.
 
@@ -640,7 +676,6 @@ This costs one flash write every K batches and never reuses a sequence number. V
 
 | Topic | Current state | Proposal |
 |---|---|---|
-| Capability negotiation | `Hello.Capabilities` is sent but ignored | Master honours capabilities such as `no-compression` and `max-frame=<bytes>` |
 | Version check | Receivers ignore `Version` | Reject unsupported versions in `HelloAck` |
 | Error message | `0x0B` defined but unused | Use it for protocol violations before closing |
 | Node identity | Shared token, newest connection wins | Per-node tokens or certificates bound to NodeId |
