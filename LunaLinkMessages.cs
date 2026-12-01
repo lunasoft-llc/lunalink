@@ -23,6 +23,8 @@ public sealed class HelloAckMessage
     [Key(2)] public int HeartbeatIntervalSeconds { get; set; } = 5;
     [Key(3)] public bool Accepted { get; set; }
     [Key(4)] public string? RejectReason { get; set; }
+    /// <summary>Capabilities the master honours for this node. Contains <c>caps-v1</c> when negotiation is supported.</summary>
+    [Key(5)] public string[] Capabilities { get; set; } = [];
 }
 
 // ── TAG_DELTA (both directions) ────────────────────────────────────────

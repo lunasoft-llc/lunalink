@@ -33,6 +33,12 @@ public sealed class LunaLinkConnection : IAsyncDisposable
     /// <summary>Completes once the connection has been closed for any reason.</summary>
     public Task Completion => _closed.Task;
 
+    /// <summary>What the remote side can receive. Every outgoing frame is checked against it.</summary>
+    public LunaLinkPeerCapabilities PeerCapabilities { get; set; } = LunaLinkPeerCapabilities.Default;
+
+    /// <summary>Largest payload this side accepts; larger frames close the connection.</summary>
+    public int MaxReceivePayloadBytes { get; init; } = LunaLinkFrame.MaxPayloadSize;
+
     public event Func<LunaLinkFrame, Task>? FrameReceived;
     public event Action? Disconnected;
 
@@ -72,6 +78,12 @@ public sealed class LunaLinkConnection : IAsyncDisposable
     public async Task SendAsync(LunaLinkFrame frame, CancellationToken ct = default)
     {
         if (!IsAlive) throw new InvalidOperationException("Connection is closed.");
+        var peer = PeerCapabilities;
+        if (frame.Payload.Length > peer.MaxPayloadBytes)
+            throw new LunaLinkPayloadTooLargeException(frame.Payload.Length, peer.MaxPayloadBytes);
+        if (frame.IsCompressed && !peer.AllowCompression)
+            throw new InvalidOperationException("LunaLink: peer did not accept compressed frames.");
+
         TaskCompletionSource? tcs = null;
         if (frame.RequiresAck)
         {
@@ -94,6 +106,13 @@ public sealed class LunaLinkConnection : IAsyncDisposable
                 throw new TimeoutException($"LunaLink: ACK timeout for seq={frame.SequenceNumber}");
             }
         }
+    }
+
+    /// <summary>Serializes <paramref name="message"/> according to the peer's capabilities and wraps it in a frame.</summary>
+    public LunaLinkFrame BuildMessageFrame<T>(LunaLinkMessageType type, T message)
+    {
+        var (payload, flags) = LunaLinkSerializer.Serialize(message, PeerCapabilities);
+        return BuildFrame(type, payload, flags);
     }
 
     public LunaLinkFrame BuildFrame(LunaLinkMessageType type, byte[] payload,
@@ -128,7 +147,7 @@ public sealed class LunaLinkConnection : IAsyncDisposable
                     break;
                 }
 
-                if (payloadLen > LunaLinkFrame.MaxPayloadSize)
+                if (payloadLen > MaxReceivePayloadBytes)
                 {
                     _logger.LogWarning("LunaLink [{Remote}]: Payload too large ({Len} bytes). Disconnecting.", RemoteEndpoint, payloadLen);
                     break;

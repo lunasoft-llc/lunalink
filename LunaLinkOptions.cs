@@ -37,6 +37,18 @@ public sealed class LunaLinkOptions
     public string NodeName { get; set; } = Environment.MachineName;
     public int ReconnectDelaySeconds { get; set; } = 5;
     public int AckTimeoutSeconds { get; set; } = 5;
+
+    /// <summary>
+    /// Node: when false, asks the master never to send compressed frames (<c>no-compression</c>).
+    /// Requires a master that supports capability negotiation.
+    /// </summary>
+    public bool AcceptCompressedFrames { get; set; } = true;
+
+    /// <summary>
+    /// Node: largest payload this node accepts. Values below the protocol maximum are sent to the
+    /// master as <c>max-payload=&lt;bytes&gt;</c>; minimum 512.
+    /// </summary>
+    public int MaxReceivePayloadBytes { get; set; } = LunaLinkFrame.MaxPayloadSize;
     public int MaxRetryDelaySeconds { get; set; } = 60;
     public int OutboxReplayCollapseThreshold { get; set; } = 1_024;
     public long OutboxMaxBytes { get; set; } = 512L * 1024 * 1024;
