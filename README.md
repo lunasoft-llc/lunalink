@@ -1,32 +1,40 @@
+![LunaLink: a Ping frame shown byte for byte. The magic bytes 4c 4c 4e 4b spell LLNK, followed by version, type, flags, sequence, length, a MessagePack payload and a CRC-16.](https://raw.githubusercontent.com/lunasoft-llc/lunalink-examples/main/docs/assets/lunalink-banner-light.png)
+
 # LunaLink
 
-**Reliable node-to-master communication for .NET industrial systems.**
+[![NuGet](https://img.shields.io/nuget/v/LunaLink?style=flat-square&logo=nuget&label=nuget)](https://www.nuget.org/packages/LunaLink/)
+[![Downloads](https://img.shields.io/nuget/dt/LunaLink?style=flat-square&label=downloads)](https://www.nuget.org/packages/LunaLink/)
+[![.NET 10](https://img.shields.io/badge/.NET-10-15171a?style=flat-square)](https://dotnet.microsoft.com/)
+[![Examples](https://img.shields.io/badge/examples-GitHub-0d7a64?style=flat-square&logo=github)](https://github.com/lunasoft-llc/lunalink-examples)
 
-[![NuGet](https://img.shields.io/nuget/v/LunaLink?logo=nuget)](https://www.nuget.org/packages/LunaLink/)
-[![NuGet Downloads](https://img.shields.io/nuget/dt/LunaLink?logo=nuget)](https://www.nuget.org/packages/LunaLink/)
-[![.NET 10](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
-[![License](https://img.shields.io/badge/license-proprietary-blue)](LICENSE.txt)
+LunaLink moves real-time tag values from edge nodes (PLC gateways, field controllers, edge PCs) to a central master, and carries write commands back. It is a compact binary protocol and a .NET library built for SCADA and industrial IoT networks that drop, stall and reconnect.
 
-LunaLink is a compact binary protocol and .NET library for moving real-time tag data between distributed edge nodes and a central master. It is designed for SCADA, industrial IoT, telemetry, and unreliable or bandwidth-constrained networks.
+A node writes every batch to a local SQLite outbox and deletes it only after the master confirms it was processed. A durable sequence number lets the master reject duplicates and detect gaps, and a full-state resync recovers when history is no longer available. The protocol handles this, so your application code only publishes values and receives them. Queuing while the node is offline requires a license (see Licensing below).
 
-It powers communication inside [Lunasoft SCADA](https://lunasoft.az/en/products/luna-scada) and can also be embedded in any .NET application.
-
-## Why LunaLink?
-
-- **Reliable delivery** - persistent SQLite outbox, ordered replay, acknowledgements, duplicate detection, and sequence-gap recovery.
-- **Efficient transport** - MessagePack serialization with automatic LZ4 compression.
-- **Industrial data model** - typed values, timestamps, quality codes, tag inventory, snapshots, history, and remote writes.
-- **Resilient connections** - automatic reconnect, heartbeat telemetry, health tracking, and backlog collapse through a full-state baseline.
-- **Secure by design** - authentication token, TLS 1.3, optional mutual TLS, and local RSA-signed license validation.
-- **Host-friendly** - server and client run as standard `BackgroundService` components with dependency injection and structured logging.
-
-## Install
+LunaLink runs inside [Lunasoft SCADA](https://lunasoft.az/en/products/luna-scada) and can be embedded in any .NET 10 application.
 
 ```shell
 dotnet add package LunaLink
 ```
 
-LunaLink currently targets **.NET 10**.
+## At a glance
+
+| | |
+|---|---|
+| **Delivery** | Durable outbox, ordered replay, application-level acknowledgements, duplicate filtering, gap detection, full-state resync |
+| **Wire** | 17-byte frame overhead, MessagePack payloads, LZ4 from 256 bytes, CRC-16 |
+| **Security** | Shared token checked in constant time, TLS 1.3, optional mutual TLS, handshake timeout |
+| **Data model** | Typed values, source timestamps, quality codes, snapshots, tag and device inventory, history backfill |
+| **Control** | Remote writes with idempotent command IDs, expiry and result queries |
+| **Hosting** | Master and node run as `BackgroundService` with dependency injection, options and structured logging |
+| **Constrained nodes** | Per-node negotiation of compression and maximum payload size |
+
+## What's new in 1.1
+
+- **Capability negotiation.** A node can ask the master never to compress frames and to keep every payload under a size it chooses. Snapshots and broadcasts are split to fit. This opens LunaLink to microcontroller nodes.
+- **Hardened master.** Requests are served only after a successful Hello, rejected and silent connections are closed, and stale connections no longer remove a reconnected node.
+- **Outbox fix.** An outbox that once reached its size limit accepts new batches again after it drains.
+- **Package fix (1.1.1).** The package now declares its `Microsoft.Extensions` dependencies, so it also builds in projects without the generic host.
 
 ## Official examples
 
@@ -221,7 +229,7 @@ When a node is offline, tag batches are stored in SQLite. Confirmed batches are 
 | `HistoryBatchDelayMilliseconds` | `100` | Node | Delay between history batches |
 | `LicenseKey` | `null` | Node | Optional LunaLink license key |
 
-See [`LunaLinkOptions.cs`](LunaLinkOptions.cs) for the complete current option set.
+All settings are properties of `LunaLinkOptions` and bind from the `LunaLink` configuration section.
 
 ## TLS and mutual TLS
 
@@ -304,7 +312,29 @@ The node records `Unknown` in SQLite before invoking the write callback and save
 
 Keep the node's command database across restarts. Each node instance should have its own `CommandStatePath`. This database also holds the automatically generated node identity. Explicitly configured `NodeId` values take precedence.
 
-Command recovery requires upgraded master and node versions. Legacy commands without a command ID follow the existing callback path. The current nine reliability tests cover outbox and inbox behavior. Disconnect-after-execution and restart recovery acceptance tests are still pending.
+Command recovery requires upgraded master and node versions. Legacy commands without a command ID follow the existing callback path.
+
+## Constrained nodes
+
+A node can tell the master what it is able to receive. This is how small devices, such as microcontroller-based nodes, avoid needing an LZ4 decoder or a 4 MiB receive buffer.
+
+```json
+{
+  "LunaLink": {
+    "MasterHost": "10.0.0.10",
+    "AcceptCompressedFrames": false,
+    "MaxReceivePayloadBytes": 1024
+  }
+}
+```
+
+The node sends `no-compression` and `max-payload=1024` in its Hello. The master confirms with `caps-v1` and from then on:
+
+- never compresses a frame for that node;
+- splits snapshots and broadcasts into frames that fit the limit;
+- does not send a write command that cannot fit, and reports it as `Failed`.
+
+Both sides need LunaLink 1.1 or later. If a node requests these limits and the master is older, the node logs a warning, because the older master ignores the request.
 
 ## Reliability guarantees
 
@@ -314,6 +344,7 @@ Command recovery requires upgraded master and node versions. Legacy commands wit
 - Corrupt outbox databases are quarantined instead of silently reused.
 - Reconnect and replay preserve ordering during normal recovery.
 - Full-state resync resolves large or unavailable sequence gaps.
+- Delivery to your master callback is at least once: a batch can be delivered again if the master stops between processing and recording it. Keep processing idempotent, for example keyed by tag and timestamp.
 
 These guarantees cover LunaLink transport. Your callback implementation remains responsible for application-specific persistence and business validation.
 
@@ -339,8 +370,7 @@ Visit [lunasoft.az](https://lunasoft.az) for licensing information.
 
 - Product and licensing: [lunasoft.az](https://lunasoft.az)
 - Package: [NuGet.org](https://www.nuget.org/packages/LunaLink/)
-- Official examples and example issues: [LunaLink Examples](https://github.com/lunasoft-llc/lunalink-examples)
-- Source and issue tracking: [GitHub](https://github.com/lunasoft-llc/lunalink)
+- Examples and issues: [LunaLink Examples](https://github.com/lunasoft-llc/lunalink-examples)
 
 When reporting a problem, include the LunaLink version, operating system, .NET version, node/master role, and relevant sanitized logs. Never publish authentication tokens, license keys, or private certificates.
 
@@ -348,4 +378,4 @@ When reporting a problem, include the LunaLink version, operating system, .NET v
 
 Copyright (c) 2025-2026 LunaSoft. All rights reserved.
 
-LunaLink is distributed under a proprietary license. See [`LICENSE.txt`](LICENSE.txt).
+LunaLink is distributed under a proprietary license. The full terms are in `LICENSE.txt`, included in the package.
