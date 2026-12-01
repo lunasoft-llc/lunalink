@@ -1,3 +1,5 @@
+![LunaLink: a Ping frame shown byte for byte. The magic bytes 4c 4c 4e 4b spell LLNK, followed by version, type, flags, sequence, length, a MessagePack payload and a CRC-16.](https://raw.githubusercontent.com/lunasoft-llc/lunalink-examples/main/docs/assets/lunalink-banner-light.png)
+
 # LunaLink
 
 [![NuGet](https://img.shields.io/nuget/v/LunaLink?style=flat-square&logo=nuget&label=nuget)](https://www.nuget.org/packages/LunaLink/)
