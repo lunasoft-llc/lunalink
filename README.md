@@ -1,5 +1,3 @@
-![LunaLink: a Ping frame shown byte for byte. The magic bytes 4c 4c 4e 4b spell LLNK, followed by version, type, flags, sequence, length, a MessagePack payload and a CRC-16.](https://raw.githubusercontent.com/lunasoft-llc/lunalink-examples/main/docs/assets/lunalink-banner-light.png)
-
 # LunaLink
 
 [![NuGet](https://img.shields.io/nuget/v/LunaLink?style=flat-square&logo=nuget&label=nuget)](https://www.nuget.org/packages/LunaLink/)
@@ -35,6 +33,7 @@ dotnet add package LunaLink
 - **Hardened master.** Requests are served only after a successful Hello, rejected and silent connections are closed, and stale connections no longer remove a reconnected node.
 - **Outbox fix.** An outbox that once reached its size limit accepts new batches again after it drains.
 - **Package fix (1.1.1).** The package now declares its `Microsoft.Extensions` dependencies, so it also builds in projects without the generic host.
+- **Client fix (1.1.3).** Stopping a `LunaLinkClient` now closes its connection, so the master sees the node go offline immediately instead of when the process exits.
 
 ## Official examples
 
