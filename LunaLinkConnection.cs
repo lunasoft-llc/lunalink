@@ -5,6 +5,7 @@ using System.Net.Security;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using Microsoft.Extensions.Logging;
 
@@ -19,8 +20,7 @@ public sealed class LunaLinkConnection : IAsyncDisposable
     private readonly Stream _stream;
     private readonly ILogger _logger;
     private readonly Channel<(LunaLinkFrame frame, TaskCompletionSource? ack)> _sendQueue;
-    private readonly Dictionary<uint, TaskCompletionSource> _pendingAcks = new();
-    private readonly SemaphoreSlim _pendingAcksLock = new(1, 1);
+    private readonly ConcurrentDictionary<uint, TaskCompletionSource> _pendingAcks = new();
     private uint _sequenceNumber;
     private readonly CancellationTokenSource _cts = new();
     private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -76,9 +76,9 @@ public sealed class LunaLinkConnection : IAsyncDisposable
         if (frame.RequiresAck)
         {
             tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            await _pendingAcksLock.WaitAsync(ct);
-            try { _pendingAcks[frame.SequenceNumber] = tcs; }
-            finally { _pendingAcksLock.Release(); }
+            _pendingAcks[frame.SequenceNumber] = tcs;
+            // The connection may have closed between the IsAlive check and registration.
+            if (!IsAlive) FailPendingAcks();
         }
 
         await _sendQueue.Writer.WriteAsync((frame, tcs), ct);
@@ -90,9 +90,7 @@ public sealed class LunaLinkConnection : IAsyncDisposable
             try { await tcs.Task.WaitAsync(linked.Token); }
             catch (OperationCanceledException)
             {
-                await _pendingAcksLock.WaitAsync(CancellationToken.None);
-                try { _pendingAcks.Remove(frame.SequenceNumber); }
-                finally { _pendingAcksLock.Release(); }
+                _pendingAcks.TryRemove(frame.SequenceNumber, out _);
                 throw new TimeoutException($"LunaLink: ACK timeout for seq={frame.SequenceNumber}");
             }
         }
@@ -158,16 +156,8 @@ public sealed class LunaLinkConnection : IAsyncDisposable
                 if (msgType == LunaLinkMessageType.Ack)
                 {
                     var ack = LunaLinkSerializer.Deserialize<AckMessage>(payload, flags);
-                    await _pendingAcksLock.WaitAsync(ct);
-                    try
-                    {
-                        if (_pendingAcks.TryGetValue(ack.AckedSeq, out var tcs))
-                        {
-                            _pendingAcks.Remove(ack.AckedSeq);
-                            tcs.TrySetResult();
-                        }
-                    }
-                    finally { _pendingAcksLock.Release(); }
+                    if (_pendingAcks.TryRemove(ack.AckedSeq, out var tcs))
+                        tcs.TrySetResult();
                     continue;
                 }
 
@@ -184,9 +174,13 @@ public sealed class LunaLinkConnection : IAsyncDisposable
             }
         }
         catch (OperationCanceledException) { }
-        catch (Exception) when (IsAlive)
+        catch (EndOfStreamException) when (IsAlive)
         {
-            _logger.LogError("LunaLink [{Remote}]: Reader error.", RemoteEndpoint);
+            _logger.LogInformation("LunaLink [{Remote}]: Connection closed by remote.", RemoteEndpoint);
+        }
+        catch (Exception ex) when (IsAlive)
+        {
+            _logger.LogError(ex, "LunaLink [{Remote}]: Reader error.", RemoteEndpoint);
         }
         finally
         {
@@ -218,8 +212,17 @@ public sealed class LunaLinkConnection : IAsyncDisposable
         if (Interlocked.Exchange(ref _disconnected, 1) != 0) return;
         try { _cts.Cancel(); } catch (ObjectDisposedException) { }
         try { _stream.Close(); } catch { }
+        FailPendingAcks();
         try { Disconnected?.Invoke(); }
         finally { _closed.TrySetResult(); }
+    }
+
+    // Senders waiting for an ACK fail immediately instead of sitting out the full ACK timeout.
+    private void FailPendingAcks()
+    {
+        foreach (var seq in _pendingAcks.Keys)
+            if (_pendingAcks.TryRemove(seq, out var tcs))
+                tcs.TrySetException(new IOException($"LunaLink [{RemoteEndpoint}]: Connection closed before ACK was received."));
     }
 
     private static async Task ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)
@@ -239,6 +242,5 @@ public sealed class LunaLinkConnection : IAsyncDisposable
         _sendQueue.Writer.TryComplete();
         await _stream.DisposeAsync();
         _cts.Dispose();
-        _pendingAcksLock.Dispose();
     }
 }
