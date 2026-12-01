@@ -138,7 +138,25 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
     private async Task ConnectAndRunAsync(CancellationToken ct)
     {
-        var tcp = new TcpClient();
+        // The socket and connection belong to this attempt. They are closed however it ends (stop, failed
+        // handshake, dropped link), so a stopped client never leaves the master believing the node is online.
+        using var tcp = new TcpClient();
+        LunaLinkConnection? connection = null;
+        try
+        {
+            connection = await ConnectAsync(tcp, ct);
+            while (connection.IsAlive && !ct.IsCancellationRequested)
+                await Task.Delay(500, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+        finally
+        {
+            _registered = false;
+            if (connection != null) await connection.DisposeAsync();
+        }
+    }
+
+    private async Task<LunaLinkConnection> ConnectAsync(TcpClient tcp, CancellationToken ct)
+    {
         await tcp.ConnectAsync(_options.MasterHost!, _options.Port, ct);
 
         Stream stream = tcp.GetStream();
@@ -155,21 +173,22 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             stream = ssl;
         }
 
-        _connection = new LunaLinkConnection(stream, _options.MasterHost!, _logger)
+        var connection = new LunaLinkConnection(stream, _options.MasterHost!, _logger)
         {
             MaxReceivePayloadBytes = Math.Clamp(_options.MaxReceivePayloadBytes,
                 LunaLinkCapabilities.MinMaxPayloadBytes, LunaLinkFrame.MaxPayloadSize)
         };
+        _connection = connection;
         _connectedAt = DateTimeOffset.UtcNow;
         if (_hasConnected) Interlocked.Increment(ref _reconnectCount);
         _hasConnected = true;
-        _connection.FrameReceived += frame => OnFrameReceived(frame, ct);
-        _connection.Disconnected += () =>
+        connection.FrameReceived += frame => OnFrameReceived(frame, ct);
+        connection.Disconnected += () =>
         {
             _registered = false;
             _logger.LogWarning("LunaLink Client: Disconnected from master.");
         };
-        _connection.Start();
+        connection.Start();
 
         // Register with master
         await SendHelloAsync(ct);
@@ -177,10 +196,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         // Start loops
         _ = Task.Run(() => HeartbeatLoop(ct), ct);
         _ = Task.Run(() => ChaosLoop(ct), ct);
-
-        // Wait until disconnected
-        while (_connection.IsAlive && !ct.IsCancellationRequested)
-            await Task.Delay(500, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return connection;
     }
 
     private async Task SendHelloAsync(CancellationToken ct)
