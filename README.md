@@ -36,6 +36,7 @@ dotnet add package LunaLink
 - **Outbox fix.** An outbox that once reached its size limit accepts new batches again after it drains.
 - **Package fix (1.1.1).** The package now declares its `Microsoft.Extensions` dependencies, so it also builds in projects without the generic host.
 - **Client fix (1.1.3).** Stopping a `LunaLinkClient` now closes its connection, so the master sees the node go offline immediately instead of when the process exits.
+- **Storage fix (1.1.4).** LunaLink no longer stores its databases in the working directory on Linux hosts without `~/.local/share`; see [Data directory](#data-directory).
 
 ## Official examples
 
