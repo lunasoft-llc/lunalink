@@ -21,8 +21,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
     {
         _options = options.Value;
         _logger = logger;
-        var dataDir = Environment.GetEnvironmentVariable("SCADA_DATA_DIR") ??
-                      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LunaLink");
+        var dataDir = LunaLinkPaths.DataDirectory;
         _dbPath = Path.Combine(dataDir, "outbox.db");
     }
 

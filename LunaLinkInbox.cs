@@ -17,8 +17,7 @@ internal sealed class LunaLinkInbox : IAsyncDisposable
     public LunaLinkInbox(ILogger logger)
     {
         _logger = logger;
-        var dataDir = Environment.GetEnvironmentVariable("SCADA_DATA_DIR") ??
-                      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LunaLink");
+        var dataDir = LunaLinkPaths.DataDirectory;
         _path = Path.Combine(dataDir, "master-inbox.db");
     }
 
