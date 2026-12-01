@@ -211,6 +211,8 @@ When a node is offline, tag batches are stored in SQLite. Confirmed batches are 
 | `ReconnectDelaySeconds` | `5` | Node | Initial reconnect delay |
 | `MaxRetryDelaySeconds` | `60` | Node | Maximum reconnect delay |
 | `AckTimeoutSeconds` | `5` | Node | Delivery acknowledgement timeout |
+| `AcceptCompressedFrames` | `true` | Node | `false` asks the master never to send compressed frames |
+| `MaxReceivePayloadBytes` | `4 MiB` | Node | Largest payload the node accepts (minimum 512). The master splits snapshots and broadcasts to fit |
 | `OutboxReplayCollapseThreshold` | `1024` | Node | Pending-batch threshold for full-state resync |
 | `OutboxMaxBytes` | `512 MiB` | Node | Persistent outbox size limit |
 | `OutboxRetentionDays` | `7` | Node | Persistent outbox retention |
