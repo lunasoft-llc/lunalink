@@ -203,6 +203,7 @@ When a node is offline, tag batches are stored in SQLite. Confirmed batches are 
 | `Port` | `7788` | Both | TCP port |
 | `UseTls` | `false` | Both | Enables TLS transport |
 | `AuthToken` | `null` | Both | Shared authentication token |
+| `HandshakeTimeoutSeconds` | `10` | Master | Time a new connection has to finish TLS and send a valid Hello before it is closed |
 | `MasterHost` | `null` | Node | Master hostname or IP address |
 | `NodeId` | persisted generated ID | Node | Explicit identity, or an automatically generated identity retained across restarts |
 | `CommandStatePath` | `null` | Node | SQLite file for node identity and write results. Defaults to `commands.db` under `SCADA_DATA_DIR`, or local application data / `LunaLink` |
