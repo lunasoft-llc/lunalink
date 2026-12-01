@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using FluentAssertions;
 using MessagePack;
 using Microsoft.Data.Sqlite;
@@ -184,8 +185,36 @@ public sealed class ReliableDeliveryTests : IDisposable
         await outbox.DisposeAsync();
     }
 
-    private LunaLinkOutbox CreateOutbox() => new(
-        Options.Create(new LunaLinkOptions { OutboxMaxBytes = 16 * 1024 * 1024, OutboxRetentionDays = 7 }),
+    [Fact]
+    public async Task Outbox_AcceptsNewBatchesAfterFullOutboxIsDrained()
+    {
+        var outbox = CreateOutbox(maxBytes: 512 * 1024);
+        await outbox.InitializeAsync();
+        var big = new TagDeltaItem
+        {
+            TagId = Guid.NewGuid().ToByteArray(),
+            ValueBytes = RandomNumberGenerator.GetBytes(32 * 1024),
+            DataType = (byte)LunaLinkDataType.Int16
+        };
+
+        var filled = false;
+        for (var i = 0; i < 100 && !filled; i++)
+        {
+            try { await outbox.EnqueueBatchAsync([big]); }
+            catch (IOException) { filled = true; }
+        }
+        filled.Should().BeTrue("the outbox limit must be reached for this test to be meaningful");
+
+        var latest = await outbox.GetLatestPendingSequenceAsync();
+        await outbox.DeleteThroughSequenceAsync(latest!.Value);
+
+        var act = () => outbox.EnqueueBatchAsync([big]);
+        await act.Should().NotThrowAsync("freed pages are reusable and must not count against the limit");
+        await outbox.DisposeAsync();
+    }
+
+    private LunaLinkOutbox CreateOutbox(long maxBytes = 16 * 1024 * 1024) => new(
+        Options.Create(new LunaLinkOptions { OutboxMaxBytes = maxBytes, OutboxRetentionDays = 7 }),
         NullLogger<LunaLinkOutbox>.Instance);
 
     private static TagDeltaItem Delta(long timestamp) => new()

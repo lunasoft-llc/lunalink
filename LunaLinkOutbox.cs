@@ -298,13 +298,13 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
         if (affected > 0) _logger.LogCritical("LunaLink outbox retention quarantined expired records; operator review is required.");
     }
 
+    // Bytes actually in use. Pages freed by deleted batches stay in the file on the
+    // freelist and are reused by SQLite, so they must not count against the limit.
     private async Task<long> GetDatabaseSizeAsync(CancellationToken ct)
     {
-        await using var pageCount = _db!.CreateCommand();
-        pageCount.CommandText = "PRAGMA page_count";
-        await using var pageSize = _db.CreateCommand();
-        pageSize.CommandText = "PRAGMA page_size";
-        return Convert.ToInt64(await pageCount.ExecuteScalarAsync(ct)) * Convert.ToInt64(await pageSize.ExecuteScalarAsync(ct));
+        await using var cmd = _db!.CreateCommand();
+        cmd.CommandText = "SELECT (page_count - freelist_count) * page_size FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()";
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
     }
 
     public async ValueTask DisposeAsync()
