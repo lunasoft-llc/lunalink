@@ -252,6 +252,27 @@ public sealed class ServerIntegrationTests : IAsyncLifetime
             .Should().HaveCount(60);
     }
 
+    [Fact]
+    public async Task StoppingClient_ClosesItsConnectionToTheMaster()
+    {
+        var options = Options.Create(new LunaLinkOptions
+        {
+            MasterHost = "127.0.0.1", Port = _port, NodeId = "node-client", NodeName = "Client", AuthToken = Token
+        });
+        var client = new LunaLinkClient(
+            NullLogger<LunaLinkClient>.Instance, options, new FakeClientCallback(),
+            new LunaLinkOutbox(options, NullLogger<LunaLinkOutbox>.Instance));
+        await client.StartAsync(CancellationToken.None);
+        await WaitUntilAsync(() => client.IsConnected && _tracker.GetNode("node-client") != null, "client did not register");
+
+        await client.StopAsync(CancellationToken.None);
+        client.Dispose();
+
+        await WaitUntilAsync(() => _tracker.GetNode("node-client") == null,
+            "the master must see the node disconnect once the client is stopped");
+        await WaitUntilAsync(() => _server.ActiveConnectionCount == 0, "connection was not released");
+    }
+
     private static List<TagDeltaItem> TagsIn(IEnumerable<LunaLinkFrame> frames) =>
         frames.SelectMany(f => LunaLinkSerializer.Deserialize<SnapshotRespMessage>(f.Payload, f.Flags).Tags).ToList();
 
@@ -380,6 +401,20 @@ internal sealed class TestNode : IAsyncDisposable
         await Connection.DisposeAsync();
         _tcp.Dispose();
     }
+}
+
+internal sealed class FakeClientCallback : ILunaLinkClientCallback
+{
+    public Task<List<LunaLinkTagSnapshot>> GetSnapshotAsync(IEnumerable<Guid>? tagIds, CancellationToken ct) =>
+        Task.FromResult(new List<LunaLinkTagSnapshot>());
+
+    public Task ProcessDataPointAsync(Guid tagId, string? tagName, object? value, LunaLinkQuality quality,
+        DateTimeOffset timestamp, LunaLinkDataType dataType) => Task.CompletedTask;
+
+    public Task<bool> WriteTagAsync(Guid tagId, string? tagName, object? value, CancellationToken ct) =>
+        Task.FromResult(true);
+
+    public Task<int> GetConnectedDeviceCountAsync(CancellationToken ct) => Task.FromResult(0);
 }
 
 internal sealed class FakeServerCallback : ILunaLinkServerCallback
