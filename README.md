@@ -213,7 +213,7 @@ When a node is offline, tag batches are stored in SQLite. Confirmed batches are 
 | `HandshakeTimeoutSeconds` | `10` | Master | Time a new connection has to finish TLS and send a valid Hello before it is closed |
 | `MasterHost` | `null` | Node | Master hostname or IP address |
 | `NodeId` | persisted generated ID | Node | Explicit identity, or an automatically generated identity retained across restarts |
-| `CommandStatePath` | `null` | Node | SQLite file for node identity and write results. Defaults to `commands.db` under `SCADA_DATA_DIR`, or local application data / `LunaLink` |
+| `CommandStatePath` | `null` | Node | SQLite file for node identity and write results. Defaults to `commands.db` in the [data directory](#data-directory) |
 | `NodeName` | machine name | Node | Human-readable node name |
 | `ReconnectDelaySeconds` | `5` | Node | Initial reconnect delay |
 | `MaxRetryDelaySeconds` | `60` | Node | Maximum reconnect delay |
@@ -229,6 +229,15 @@ When a node is offline, tag batches are stored in SQLite. Confirmed batches are 
 | `LicenseKey` | `null` | Node | Optional LunaLink license key |
 
 All settings are properties of `LunaLinkOptions` and bind from the `LunaLink` configuration section.
+
+### Data directory
+
+The outbox (`outbox.db`), the master inbox (`master-inbox.db`), node write results (`commands.db`) and the license cache live in one directory:
+
+1. `SCADA_DATA_DIR`, when the environment variable is set and not blank.
+2. Otherwise `LunaLink` under local application data (`%LOCALAPPDATA%` on Windows, `~/.local/share` on Linux). The folder is created when it does not exist yet.
+
+Versions up to 1.1.3 used `LunaLink` under the working directory on Linux hosts without `~/.local/share`. If that folder exists and the new location is still empty, it is kept, so an upgrade does not lose unsent batches. In containers, set `SCADA_DATA_DIR` to a volume that belongs to the deployment: a master inbox that outlives its nodes' state treats their new batches as duplicates.
 
 ## TLS and mutual TLS
 
