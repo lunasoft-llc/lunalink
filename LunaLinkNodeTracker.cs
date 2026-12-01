@@ -24,9 +24,31 @@ public sealed class LunaLinkNodeTracker
 
     public void RegisterConnection(string nodeId, string nodeName, LunaLinkConnection conn)
     {
-        _nodes[nodeId] = new NodeState(nodeId, nodeName, conn, DateTimeOffset.UtcNow, SubscribedTags: new ConcurrentDictionary<Guid, bool>());
+        NodeState? replaced = null;
+        _nodes.AddOrUpdate(nodeId,
+            _ => NewState(nodeId, nodeName, conn),
+            (_, existing) =>
+            {
+                replaced = existing;
+                return NewState(nodeId, nodeName, conn);
+            });
+
+        // A node may reconnect before its previous socket is detected as dead, or a second
+        // process may be configured with the same NodeId. The newest connection wins; the
+        // previous one is closed so it cannot keep sending data under the same identity.
+        if (replaced != null && !ReferenceEquals(replaced.Connection, conn))
+        {
+            _logger.LogWarning(
+                "LunaLinkNodeTracker: Node '{NodeId}' registered again from {NewRemote}; closing previous connection from {OldRemote}.",
+                nodeId, conn.RemoteEndpoint, replaced.Connection.RemoteEndpoint);
+            _ = replaced.Connection.DisposeAsync().AsTask();
+        }
+
         _logger.LogInformation("LunaLinkNodeTracker: Node '{NodeId}' registered. Total: {Count}", nodeId, _nodes.Count);
     }
+
+    private static NodeState NewState(string nodeId, string nodeName, LunaLinkConnection conn) =>
+        new(nodeId, nodeName, conn, DateTimeOffset.UtcNow, SubscribedTags: new ConcurrentDictionary<Guid, bool>());
 
     public void RegisterConnection(string nodeId, LunaLinkConnection conn) =>
         RegisterConnection(nodeId, string.Empty, conn);
@@ -48,6 +70,25 @@ public sealed class LunaLinkNodeTracker
     {
         _nodes.TryRemove(nodeId, out _);
         _logger.LogInformation("LunaLinkNodeTracker: Node '{NodeId}' removed. Total: {Count}", nodeId, _nodes.Count);
+    }
+
+    /// <summary>
+    /// Removes the node only while it is still registered to <paramref name="conn"/>.
+    /// A late disconnect from a superseded connection must not remove the node's newer registration.
+    /// </summary>
+    public bool RemoveConnection(string nodeId, LunaLinkConnection conn)
+    {
+        while (_nodes.TryGetValue(nodeId, out var state))
+        {
+            if (!ReferenceEquals(state.Connection, conn)) return false;
+            if (_nodes.TryRemove(KeyValuePair.Create(nodeId, state)))
+            {
+                _logger.LogInformation("LunaLinkNodeTracker: Node '{NodeId}' removed. Total: {Count}", nodeId, _nodes.Count);
+                return true;
+            }
+            // The state was replaced concurrently (e.g. heartbeat update); re-check.
+        }
+        return false;
     }
 
     public void UpdateHeartbeat(string nodeId, HeartbeatMessage hb)
