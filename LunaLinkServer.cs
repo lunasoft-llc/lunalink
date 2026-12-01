@@ -382,8 +382,10 @@ public sealed class LunaLinkServer : BackgroundService
     {
         if (conn.NodeId != null)
         {
-            _nodeTracker.RemoveConnection(conn.NodeId);
-            _logger.LogWarning("LunaLink: Node '{NodeId}' disconnected.", conn.NodeId);
+            if (_nodeTracker.RemoveConnection(conn.NodeId, conn))
+                _logger.LogWarning("LunaLink: Node '{NodeId}' disconnected.", conn.NodeId);
+            else
+                _logger.LogInformation("LunaLink: Superseded connection for node '{NodeId}' from {Remote} closed.", conn.NodeId, conn.RemoteEndpoint);
         }
     }
 

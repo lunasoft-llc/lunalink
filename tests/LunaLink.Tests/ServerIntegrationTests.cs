@@ -53,6 +53,37 @@ public sealed class ServerIntegrationTests : IAsyncLifetime
         _tracker.GetNode("node-a").Should().BeNull();
     }
 
+    [Fact]
+    public async Task Server_KeepsReconnectedNodeWhenStaleConnectionDropsLater()
+    {
+        var stale = await TestNode.ConnectAsync(_port);
+        (await stale.HelloAsync("node-a", Token)).Accepted.Should().BeTrue();
+
+        await using var fresh = await TestNode.ConnectAsync(_port);
+        (await fresh.HelloAsync("node-a", Token)).Accepted.Should().BeTrue();
+
+        await stale.DisposeAsync();
+        await WaitUntilAsync(() => _server.ActiveConnectionCount == 1, "stale connection was not released");
+
+        var node = _tracker.GetNode("node-a");
+        node.Should().NotBeNull("the stale connection's disconnect must not remove the newer registration");
+        node!.Connection.IsAlive.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Server_ClosesPreviousConnectionWhenNodeIdRegistersAgain()
+    {
+        await using var first = await TestNode.ConnectAsync(_port);
+        (await first.HelloAsync("node-a", Token)).Accepted.Should().BeTrue();
+
+        await using var second = await TestNode.ConnectAsync(_port);
+        (await second.HelloAsync("node-a", Token)).Accepted.Should().BeTrue();
+
+        await first.Connection.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        first.Connection.IsAlive.Should().BeFalse();
+        second.Connection.IsAlive.Should().BeTrue();
+    }
+
     internal static int GetFreePort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
