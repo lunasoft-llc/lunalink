@@ -45,10 +45,27 @@ public sealed class LunaLinkConnection : IAsyncDisposable
             new BoundedChannelOptions(512) { FullMode = BoundedChannelFullMode.Wait });
     }
 
+    private Task? _writerTask;
+
     public void Start()
     {
         _ = Task.Run(() => ReaderLoop(_cts.Token));
-        _ = Task.Run(() => WriterLoop(_cts.Token));
+        _writerTask = Task.Run(() => WriterLoop(_cts.Token));
+    }
+
+    /// <summary>
+    /// Stops accepting new frames, gives already queued frames up to <paramref name="drainTimeout"/>
+    /// to reach the wire, then closes the connection. Used to deliver a final message such as a rejection.
+    /// </summary>
+    public async Task CloseAsync(TimeSpan drainTimeout)
+    {
+        _sendQueue.Writer.TryComplete();
+        if (_writerTask != null)
+        {
+            try { await _writerTask.WaitAsync(drainTimeout); }
+            catch (TimeoutException) { }
+        }
+        MarkDisconnected();
     }
 
     // Send a frame; if RequiresAck, awaits acknowledgment (max 3s)

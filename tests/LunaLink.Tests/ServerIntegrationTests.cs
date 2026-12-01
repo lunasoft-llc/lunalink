@@ -84,6 +84,41 @@ public sealed class ServerIntegrationTests : IAsyncLifetime
         second.Connection.IsAlive.Should().BeTrue();
     }
 
+    [Fact]
+    public async Task Server_IgnoresSnapshotRequestBeforeHello()
+    {
+        await using var intruder = await TestNode.ConnectAsync(_port);
+
+        await intruder.SendAsync(LunaLinkMessageType.SnapshotReq, new SnapshotReqMessage());
+
+        (await intruder.ReceiveAsync(LunaLinkMessageType.SnapshotResp, timeoutMs: 1000))
+            .Should().BeNull("tag data must not be served to a peer that has not authenticated");
+        _callback.SnapshotRequests.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Server_RejectsWrongTokenAndClosesConnection()
+    {
+        await using var intruder = await TestNode.ConnectAsync(_port);
+
+        var ack = await intruder.HelloAsync("node-x", "wrong-token");
+
+        ack.Accepted.Should().BeFalse();
+        await intruder.Connection.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        _tracker.GetNode("node-x").Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Server_ServesSnapshotAfterSuccessfulHello()
+    {
+        await using var node = await TestNode.ConnectAsync(_port);
+        (await node.HelloAsync("node-a", Token)).Accepted.Should().BeTrue();
+
+        await node.SendAsync(LunaLinkMessageType.SnapshotReq, new SnapshotReqMessage());
+
+        (await node.ReceiveAsync(LunaLinkMessageType.SnapshotResp)).Should().NotBeNull();
+    }
+
     internal static int GetFreePort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
