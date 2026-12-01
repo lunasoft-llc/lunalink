@@ -140,6 +140,121 @@ public sealed class ServerIntegrationTests : IAsyncLifetime
         _tracker.GetNode("node-a").Should().NotBeNull();
     }
 
+    [Fact]
+    public async Task HelloAck_AdvertisesNegotiationSupport()
+    {
+        await using var node = await TestNode.ConnectAsync(_port);
+
+        var ack = await node.HelloAsync("node-a", Token);
+
+        ack.Capabilities.Should().Equal(LunaLinkCapabilities.NegotiationV1);
+    }
+
+    [Fact]
+    public async Task Snapshot_IsCompressedForNodeWithoutRestrictions()
+    {
+        _callback.SnapshotSize = 200;
+        await using var node = await TestNode.ConnectAsync(_port);
+        (await node.HelloAsync("node-a", Token)).Accepted.Should().BeTrue();
+
+        await node.SendAsync(LunaLinkMessageType.SnapshotReq, new SnapshotReqMessage());
+        var frames = await node.ReceiveAllAsync(LunaLinkMessageType.SnapshotResp);
+
+        frames.Should().ContainSingle().Which.IsCompressed.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Snapshot_IsNeverCompressedWhenNodeRequestsNoCompression()
+    {
+        _callback.SnapshotSize = 200;
+        await using var node = await TestNode.ConnectAsync(_port);
+        var ack = await node.HelloAsync("node-a", Token, "tag-delta", LunaLinkCapabilities.NoCompression);
+        ack.Accepted.Should().BeTrue();
+        ack.Capabilities.Should().Contain([LunaLinkCapabilities.NegotiationV1, LunaLinkCapabilities.NoCompression]);
+
+        await node.SendAsync(LunaLinkMessageType.SnapshotReq, new SnapshotReqMessage());
+        var frames = await node.ReceiveAllAsync(LunaLinkMessageType.SnapshotResp);
+
+        frames.Should().NotBeEmpty().And.OnlyContain(f => !f.IsCompressed);
+        TagsIn(frames).Should().HaveCount(200);
+    }
+
+    [Fact]
+    public async Task Snapshot_IsSplitToFitNodePayloadLimit()
+    {
+        _callback.SnapshotSize = 200;
+        await using var node = await TestNode.ConnectAsync(_port);
+        var ack = await node.HelloAsync("node-a", Token, LunaLinkCapabilities.NoCompression, "max-payload=1024");
+        ack.Capabilities.Should().Contain("max-payload=1024");
+
+        await node.SendAsync(LunaLinkMessageType.SnapshotReq, new SnapshotReqMessage());
+        var frames = await node.ReceiveAllAsync(LunaLinkMessageType.SnapshotResp);
+
+        frames.Should().HaveCountGreaterThan(1);
+        frames.Should().OnlyContain(f => f.Payload.Length <= 1024);
+        TagsIn(frames).Select(t => Convert.ToHexString(t.TagId)).Should().OnlyHaveUniqueItems().And.HaveCount(200);
+    }
+
+    [Theory]
+    [InlineData("max-payload=100")]
+    [InlineData("max-payload=abc")]
+    [InlineData("max-payload=-1")]
+    public async Task Hello_IsRejectedForInvalidPayloadLimit(string capability)
+    {
+        await using var node = await TestNode.ConnectAsync(_port);
+
+        var ack = await node.HelloAsync("node-a", Token, capability);
+
+        ack.Accepted.Should().BeFalse();
+        ack.RejectReason.Should().Contain("max-payload");
+        await node.Connection.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task WriteCommand_LargerThanNodeLimit_IsNotSentAndReportsFailed()
+    {
+        await using var node = await TestNode.ConnectAsync(_port);
+        (await node.HelloAsync("node-a", Token, "max-payload=1024")).Accepted.Should().BeTrue();
+
+        var result = await _tracker.SendWriteCommandWithResultAsync("node-a", new TagWriteCmdMessage
+        {
+            TagId = Guid.NewGuid().ToByteArray(),
+            ValueBytes = System.Security.Cryptography.RandomNumberGenerator.GetBytes(2000), // incompressible
+            DataType = (byte)LunaLinkDataType.String
+        });
+
+        result.Status.Should().Be(LunaLinkWriteStatus.Failed);
+        result.ErrorMessage.Should().Contain("1024");
+        (await node.ReceiveAsync(LunaLinkMessageType.TagWriteCmd, timeoutMs: 500)).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Broadcast_IsSplitToFitNodePayloadLimit()
+    {
+        await using var node = await TestNode.ConnectAsync(_port);
+        (await node.HelloAsync("node-a", Token, LunaLinkCapabilities.NoCompression, "max-payload=600")).Accepted.Should().BeTrue();
+        var items = Enumerable.Range(0, 60).Select(i => new TagDeltaItem
+        {
+            TagId = Guid.NewGuid().ToByteArray(),
+            ValueBytes = [0, (byte)i],
+            Quality = (byte)LunaLinkQuality.Good,
+            TimestampMs = 1,
+            DataType = (byte)LunaLinkDataType.Int16
+        }).ToArray();
+        await node.SendAsync(LunaLinkMessageType.Subscribe, new SubscribeMessage { TagIds = items.Select(i => i.TagId).ToArray() });
+        await WaitUntilAsync(() => _tracker.GetNode("node-a")?.SubscribedTags?.Count == 60, "subscription was not registered");
+
+        await _tracker.BroadcastTagDeltaAsync(new TagDeltaMessage { Deltas = items });
+        var frames = await node.ReceiveAllAsync(LunaLinkMessageType.TagDelta);
+
+        frames.Should().HaveCountGreaterThan(1).And.OnlyContain(f => f.Payload.Length <= 600 && !f.IsCompressed);
+        frames.SelectMany(f => LunaLinkSerializer.Deserialize<TagDeltaMessage>(f.Payload, f.Flags).Deltas)
+            .Should().HaveCount(60);
+    }
+
+    private static List<TagDeltaItem> TagsIn(IEnumerable<LunaLinkFrame> frames) =>
+        frames.SelectMany(f => LunaLinkSerializer.Deserialize<SnapshotRespMessage>(f.Payload, f.Flags).Tags).ToList();
+
     internal static int GetFreePort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -220,9 +335,12 @@ internal sealed class TestNode : IAsyncDisposable
         return new TestNode(tcp);
     }
 
-    public async Task<HelloAckMessage> HelloAsync(string nodeId, string? token)
+    public async Task<HelloAckMessage> HelloAsync(string nodeId, string? token, params string[] capabilities)
     {
-        await SendAsync(LunaLinkMessageType.Hello, new HelloMessage { NodeId = nodeId, NodeName = nodeId, AuthToken = token });
+        await SendAsync(LunaLinkMessageType.Hello, new HelloMessage
+        {
+            NodeId = nodeId, NodeName = nodeId, AuthToken = token, Capabilities = capabilities
+        });
         var frame = await ReceiveAsync(LunaLinkMessageType.HelloAck);
         return LunaLinkSerializer.Deserialize<HelloAckMessage>(frame!.Value.Payload, frame.Value.Flags);
     }
@@ -248,6 +366,15 @@ internal sealed class TestNode : IAsyncDisposable
         catch (OperationCanceledException) { return null; }
     }
 
+    /// <summary>Collects frames of the given type until none has arrived for <paramref name="idleMs"/>.</summary>
+    public async Task<List<LunaLinkFrame>> ReceiveAllAsync(LunaLinkMessageType type, int idleMs = 1000)
+    {
+        var frames = new List<LunaLinkFrame>();
+        while (await ReceiveAsync(type, idleMs) is { } frame)
+            frames.Add(frame);
+        return frames;
+    }
+
     public async ValueTask DisposeAsync()
     {
         await Connection.DisposeAsync();
@@ -259,6 +386,9 @@ internal sealed class FakeServerCallback : ILunaLinkServerCallback
 {
     public int SnapshotRequests;
 
+    /// <summary>Number of tags returned by GetSnapshotAsync.</summary>
+    public int SnapshotSize = 1;
+
     public Task OnNodeHelloAsync(string nodeId, string nodeName, string remoteEndpoint, CancellationToken ct) =>
         Task.CompletedTask;
 
@@ -268,9 +398,16 @@ internal sealed class FakeServerCallback : ILunaLinkServerCallback
     public Task<List<LunaLinkTagSnapshot>> GetSnapshotAsync(IEnumerable<Guid>? tagIds, CancellationToken ct)
     {
         Interlocked.Increment(ref SnapshotRequests);
-        return Task.FromResult(new List<LunaLinkTagSnapshot>
-        {
-            new() { TagId = Guid.NewGuid(), Value = (short)1, DataType = LunaLinkDataType.Int16, Timestamp = DateTimeOffset.UtcNow }
-        });
+        return Task.FromResult(Enumerable.Range(0, SnapshotSize)
+            .Select(i => new LunaLinkTagSnapshot
+            {
+                TagId = Guid.NewGuid(),
+                TagName = $"Line1.Sensor{i:D4}",
+                Value = (short)i,
+                DataType = LunaLinkDataType.Int16,
+                Quality = LunaLinkQuality.Good,
+                Timestamp = DateTimeOffset.UtcNow
+            })
+            .ToList());
     }
 }

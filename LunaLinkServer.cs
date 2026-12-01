@@ -207,26 +207,34 @@ public sealed class LunaLinkServer : BackgroundService
         _logger.LogInformation("LunaLink: Node '{Name}' ({NodeId}) connected", hello.NodeName, hello.NodeId);
 
         string? rejectReason = null;
+        LunaLinkPeerCapabilities negotiated = LunaLinkPeerCapabilities.Default;
+        string[] acceptedCapabilities = [];
         if (!string.IsNullOrEmpty(_options.AuthToken) && !TokenMatches(hello.AuthToken, _options.AuthToken))
             rejectReason = "Invalid authentication token.";
         else if (string.IsNullOrWhiteSpace(hello.NodeId))
             rejectReason = "Node identity is required.";
+        else if (!LunaLinkCapabilities.TryNegotiate(hello.Capabilities, out negotiated, out acceptedCapabilities, out var capabilityError))
+            rejectReason = capabilityError;
 
         if (rejectReason != null)
         {
             _logger.LogWarning("LunaLink: Connection from node '{Name}' at {Remote} rejected: {Reason}",
                 hello.NodeName, conn.RemoteEndpoint, rejectReason);
-            var (errPayload, errFlags) = LunaLinkSerializer.Serialize(new HelloAckMessage
+            // Never compress the rejection: the node may not be able to decompress it.
+            conn.PeerCapabilities = new LunaLinkPeerCapabilities(false, LunaLinkCapabilities.MinMaxPayloadBytes);
+            await conn.SendAsync(conn.BuildMessageFrame(LunaLinkMessageType.HelloAck, new HelloAckMessage
             {
                 Accepted = false,
-                RejectReason = rejectReason
-            });
-            await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.HelloAck, errPayload, errFlags), ct);
+                RejectReason = Truncate(rejectReason, 200)
+            }), ct);
             // Deliver the rejection, then drop the peer so it cannot keep the socket open.
             await conn.CloseAsync(TimeSpan.FromSeconds(2));
             return;
         }
 
+        // Apply the node's limits before it is registered, so nothing (e.g. a broadcast) can
+        // reach it in a form it cannot read.
+        conn.PeerCapabilities = negotiated;
         conn.NodeId = hello.NodeId;
         _nodeTracker.RegisterConnection(hello.NodeId, hello.NodeName, conn);
 
@@ -240,16 +248,23 @@ public sealed class LunaLinkServer : BackgroundService
             _logger.LogError(ex, "LunaLink Server callback error on Node Hello: {NodeId}", hello.NodeId);
         }
 
-        var (payload, flags) = LunaLinkSerializer.Serialize(new HelloAckMessage
+        if (!negotiated.AllowCompression || negotiated.MaxPayloadBytes < LunaLinkFrame.MaxPayloadSize)
+            _logger.LogInformation(
+                "LunaLink: Node '{NodeId}' negotiated compression={Compression}, max payload={MaxPayload} bytes.",
+                hello.NodeId, negotiated.AllowCompression, negotiated.MaxPayloadBytes);
+
+        await conn.SendAsync(conn.BuildMessageFrame(LunaLinkMessageType.HelloAck, new HelloAckMessage
         {
             AssignedNodeId = hello.NodeId,
             ServerTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             HeartbeatIntervalSeconds = 5,
-            Accepted = true
-        });
-
-        await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.HelloAck, payload, flags), ct);
+            Accepted = true,
+            Capabilities = acceptedCapabilities
+        }), ct);
     }
+
+    private static string? Truncate(string? text, int maxLength) =>
+        text == null || text.Length <= maxLength ? text : text[..maxLength];
 
     private async Task HandleTagDelta(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)
     {
@@ -331,25 +346,24 @@ public sealed class LunaLinkServer : BackgroundService
         }
         catch (Exception ex)
         {
-            ack.Error = ex.Message;
+            // Bounded so the ack always fits a node's negotiated payload limit.
+            ack.Error = Truncate(ex.Message, 200);
             _logger.LogError(ex, "LunaLink historian batch {BatchId} failed for node {NodeId}.", msg.BatchId, conn.NodeId);
         }
-        var (payload, flags) = LunaLinkSerializer.Serialize(ack);
-        await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.HistoryBatchAck, payload, flags), ct);
+        await conn.SendAsync(conn.BuildMessageFrame(LunaLinkMessageType.HistoryBatchAck, ack), ct);
     }
 
     private static async Task SendDeltaAckAsync(LunaLinkConnection conn, long sequence, bool accepted,
         long expected, bool duplicate, string? error, CancellationToken ct)
     {
-        var (payload, flags) = LunaLinkSerializer.Serialize(new TagDeltaAckMessage
+        await conn.SendAsync(conn.BuildMessageFrame(LunaLinkMessageType.TagDeltaAck, new TagDeltaAckMessage
         {
             NodeSequence = sequence,
             Accepted = accepted,
             ExpectedSequence = expected,
             Duplicate = duplicate,
             Error = error
-        });
-        await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.TagDeltaAck, payload, flags), ct);
+        }), ct);
     }
 
     private async Task HandleHeartbeat(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)
@@ -365,11 +379,10 @@ public sealed class LunaLinkServer : BackgroundService
         }
         catch { }
 
-        var (payload, flags) = LunaLinkSerializer.Serialize(new HeartbeatAckMessage
+        await conn.SendAsync(conn.BuildMessageFrame(LunaLinkMessageType.HeartbeatAck, new HeartbeatAckMessage
         {
             ServerTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-        });
-        await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.HeartbeatAck, payload, flags), ct);
+        }), ct);
     }
 
     private async Task HandleSnapshotReq(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)
@@ -389,24 +402,34 @@ public sealed class LunaLinkServer : BackgroundService
             DataType = (byte)entry.DataType
         }).ToArray();
 
-        var (payload, flags) = LunaLinkSerializer.Serialize(new SnapshotRespMessage
-        {
-            Tags = deltas,
-            ServerTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-        });
+        // Split into as many responses as the node's payload limit requires. Each response is
+        // self-contained, so a node simply applies them in turn.
+        var chunks = LunaLinkChunker.Chunk(deltas, conn.PeerCapabilities.MaxPayloadBytes, out var skipped);
+        if (skipped > 0)
+            _logger.LogWarning(
+                "LunaLink: {Count} snapshot values for node '{NodeId}' exceed its payload limit of {Max} bytes and were not sent.",
+                skipped, conn.NodeId, conn.PeerCapabilities.MaxPayloadBytes);
+        if (chunks.Count == 0) chunks.Add([]); // always answer, even with an empty snapshot
 
-        await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.SnapshotResp, payload, flags), ct);
+        var serverTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        foreach (var chunk in chunks)
+        {
+            await conn.SendAsync(conn.BuildMessageFrame(LunaLinkMessageType.SnapshotResp, new SnapshotRespMessage
+            {
+                Tags = chunk,
+                ServerTimeMs = serverTimeMs
+            }), ct);
+        }
     }
 
     private async Task HandlePing(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)
     {
         var ping = LunaLinkSerializer.Deserialize<PingMessage>(frame.Payload, frame.Flags);
-        var (payload, flags) = LunaLinkSerializer.Serialize(new PongMessage
+        await conn.SendAsync(conn.BuildMessageFrame(LunaLinkMessageType.Pong, new PongMessage
         {
             EchoTimestampMs = ping.TimestampMs,
             ServerTimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-        });
-        await conn.SendAsync(conn.BuildFrame(LunaLinkMessageType.Pong, payload, flags), ct);
+        }), ct);
     }
 
     private void OnNodeDisconnected(LunaLinkConnection conn)

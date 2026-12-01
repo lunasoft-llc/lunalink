@@ -175,9 +175,24 @@ public sealed class LunaLinkNodeTracker
 
         try
         {
-            var (payload, flags) = LunaLinkSerializer.Serialize(cmd);
-            var frame = state.Connection.BuildFrame(LunaLinkMessageType.TagWriteCmd, payload, flags);
-            await state.Connection.SendAsync(frame, ct);
+            var frame = state.Connection.BuildMessageFrame(LunaLinkMessageType.TagWriteCmd, cmd);
+            try
+            {
+                await state.Connection.SendAsync(frame, ct);
+            }
+            catch (LunaLinkPayloadTooLargeException ex)
+            {
+                // Never sent, so the write certainly did not happen.
+                _logger.LogWarning("LunaLinkNodeTracker: Write command {CommandId} for node '{NodeId}' was not sent: {Reason}",
+                    cmd.CommandId, nodeId, ex.Message);
+                return new TagWriteAckMessage
+                {
+                    SeqRef = cmd.SeqRef,
+                    CommandId = cmd.CommandId,
+                    Status = LunaLinkWriteStatus.Failed,
+                    ErrorMessage = ex.Message
+                };
+            }
 
             // Wait up to 5 seconds for the ack
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -228,14 +243,20 @@ public sealed class LunaLinkNodeTracker
 
                 try
                 {
-                    var filteredMessage = new TagDeltaMessage
+                    var conn = n.Connection;
+                    var chunks = LunaLinkChunker.Chunk(filteredDeltas, conn.PeerCapabilities.MaxPayloadBytes, out var skipped);
+                    if (skipped > 0)
+                        _logger.LogWarning(
+                            "LunaLinkNodeTracker: {Count} values exceed the payload limit of node '{NodeId}' and were not broadcast.",
+                            skipped, n.NodeId);
+                    foreach (var chunk in chunks)
                     {
-                        Deltas = filteredDeltas,
-                        BatchTimestampMs = delta.BatchTimestampMs
-                    };
-                    var (payload, flags) = LunaLinkSerializer.Serialize(filteredMessage);
-                    var frame = n.Connection.BuildFrame(LunaLinkMessageType.TagDelta, payload, flags);
-                    await n.Connection.SendAsync(frame, ct);
+                        await conn.SendAsync(conn.BuildMessageFrame(LunaLinkMessageType.TagDelta, new TagDeltaMessage
+                        {
+                            Deltas = chunk,
+                            BatchTimestampMs = delta.BatchTimestampMs
+                        }), ct);
+                    }
                 }
                 catch (Exception ex)
                 {
