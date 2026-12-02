@@ -9,7 +9,7 @@
 
 LunaLink moves real-time tag values from edge nodes (PLC gateways, field controllers, edge PCs) to a central master, and carries write commands back. It is a compact binary protocol and a .NET library built for SCADA and industrial IoT networks that drop, stall and reconnect.
 
-A node writes every batch to a local SQLite outbox and deletes it only after the master confirms it was processed. A durable sequence number lets the master reject duplicates and detect gaps, and a full-state resync recovers when history is no longer available. The protocol handles this, so your application code only publishes values and receives them. Queuing while the node is offline requires a license (see Licensing below).
+A node writes every batch to a local SQLite outbox and deletes it only after the master confirms it was processed. A durable sequence number lets the master reject duplicates and detect gaps, and a full-state resync recovers when history is no longer available. The protocol handles this, so your application code only publishes values and receives them.
 
 LunaLink runs inside [Lunasoft SCADA](https://lunasoft.az/en/products/luna-scada) and can be embedded in any .NET 10 application.
 
@@ -28,6 +28,10 @@ dotnet add package LunaLink
 | **Control** | Remote writes with idempotent command IDs, expiry and result queries |
 | **Hosting** | Master and node run as `BackgroundService` with dependency injection, options and structured logging |
 | **Constrained nodes** | Per-node negotiation of compression and maximum payload size |
+
+## What's new in 1.2
+
+- **Free and open source.** LunaLink is now MIT licensed. The 50-tag limit, license keys, online validation and obfuscation are gone, and the offline outbox works for everyone. `LunaLinkOptions.LicenseKey` is ignored and marked obsolete.
 
 ## What's new in 1.1
 
@@ -229,13 +233,12 @@ When a node is offline, tag batches are stored in SQLite. Confirmed batches are 
 | `HistorySyncMode` | `Parallel` | Node | `Discard`, `Full`, or `Parallel` |
 | `HistoryBatchSize` | `2000` | Node | Samples per history batch |
 | `HistoryBatchDelayMilliseconds` | `100` | Node | Delay between history batches |
-| `LicenseKey` | `null` | Node | Optional LunaLink license key |
 
 All settings are properties of `LunaLinkOptions` and bind from the `LunaLink` configuration section.
 
 ### Data directory
 
-The outbox (`outbox.db`), the master inbox (`master-inbox.db`), node write results (`commands.db`) and the license cache live in one directory:
+The outbox (`outbox.db`), the master inbox (`master-inbox.db`), and node write results (`commands.db`) live in one directory:
 
 1. `SCADA_DATA_DIR`, when the environment variable is set and not blank.
 2. Otherwise `LunaLink` under local application data (`%LOCALAPPDATA%` on Windows, `~/.local/share` on Linux). The folder is created when it does not exist yet.
@@ -359,17 +362,6 @@ Both sides need LunaLink 1.1 or later. If a node requests these limits and the m
 
 These guarantees cover LunaLink transport. Your callback implementation remains responsible for application-specific persistence and business validation.
 
-## Licensing
-
-| Mode | Unique tags | Persistent offline outbox | Cost |
-|---|---:|---|---|
-| Freemium | 50 | No | Free |
-| Licensed | Unlimited | Yes | License required |
-
-LunaLink supports local RSA-signed keys and periodic online validation. If the licensing service is temporarily unavailable after a successful validation, a grace period applies.
-
-Visit [lunasoft.az](https://lunasoft.az) for licensing information.
-
 ## Package dependencies
 
 - [MessagePack](https://www.nuget.org/packages/MessagePack/) - binary serialization
@@ -379,14 +371,13 @@ Visit [lunasoft.az](https://lunasoft.az) for licensing information.
 
 ## Support
 
-- Product and licensing: [lunasoft.az](https://lunasoft.az)
+- Source and issues: [github.com/lunasoft-llc/lunalink](https://github.com/lunasoft-llc/lunalink)
+- Lunasoft SCADA: [lunasoft.az](https://lunasoft.az)
 - Package: [NuGet.org](https://www.nuget.org/packages/LunaLink/)
-- Examples and issues: [LunaLink Examples](https://github.com/lunasoft-llc/lunalink-examples)
+- Examples: [LunaLink Examples](https://github.com/lunasoft-llc/lunalink-examples)
 
-When reporting a problem, include the LunaLink version, operating system, .NET version, node/master role, and relevant sanitized logs. Never publish authentication tokens, license keys, or private certificates.
+When reporting a problem, include the LunaLink version, operating system, .NET version, node/master role, and relevant sanitized logs. Never publish authentication tokens or private certificates.
 
 ## License
 
-Copyright (c) 2025-2026 LunaSoft. All rights reserved.
-
-LunaLink is distributed under a proprietary license. The full terms are in `LICENSE.txt`, included in the package.
+LunaLink is released under the [MIT License](https://github.com/lunasoft-llc/lunalink/blob/main/LICENSE). Copyright (c) 2026 Sarvin Aliyev (lunasoft.az).

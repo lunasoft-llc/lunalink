@@ -1,6 +1,6 @@
 namespace LunaLink;
 
-/// <summary>Where LunaLink keeps its durable state (outbox, inbox, write results, license cache).</summary>
+/// <summary>Where LunaLink keeps its durable state (outbox, inbox, write results).</summary>
 internal static class LunaLinkPaths
 {
     private const string FolderName = "LunaLink";

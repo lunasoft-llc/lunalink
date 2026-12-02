@@ -1,9 +1,0 @@
-<?xml version='1.0'?>
-<Obfuscator>
-  <Var name="InPath" value="bin\Release\net10.0" />
-  <Var name="OutPath" value="bin\Release\net10.0\obfuscated" />
-  <Var name="KeepPublicApi" value="true" /> 
-  <Var name="HidePrivateApi" value="true" /> 
-  <AssemblySearchPath path="bin\Release\net10.0" />
-  <Module file="$(InPath)\LunaLink.dll" />
-</Obfuscator>

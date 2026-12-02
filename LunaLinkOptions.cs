@@ -23,7 +23,8 @@ public sealed class LunaLinkOptions
     /// </summary>
     public int HandshakeTimeoutSeconds { get; set; } = 10;
 
-    // Licensing Options
+    /// <summary>Ignored. LunaLink is free and open source under the MIT license since 1.2.0.</summary>
+    [Obsolete("LunaLink is free and open source under the MIT license since 1.2.0. This setting is ignored and will be removed.")]
     public string? LicenseKey { get; set; }
 
     // Server (Master mode) options

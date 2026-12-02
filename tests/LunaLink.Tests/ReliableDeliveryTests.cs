@@ -213,6 +213,25 @@ public sealed class ReliableDeliveryTests : IDisposable
         await outbox.DisposeAsync();
     }
 
+    [Fact]
+    public async Task OfflineClient_QueuesEveryTag_WithoutAnyLicense()
+    {
+        var outbox = CreateOutbox();
+        await outbox.InitializeAsync();
+        var client = new LunaLinkClient(NullLogger<LunaLinkClient>.Instance,
+            Options.Create(new LunaLinkOptions { MasterHost = "127.0.0.1" }), new FakeClientCallback(), outbox);
+        var now = DateTimeOffset.UtcNow;
+        var deltas = Enumerable.Range(0, 60)
+            .Select(i => (Guid.NewGuid(), (string?)$"tag{i}", (object?)i, LunaLinkQuality.Good, now, LunaLinkDataType.Int32))
+            .ToList();
+
+        await client.SendTagDeltaAsync(deltas);
+
+        var batch = (await outbox.GetPendingSequenceBatchesAsync(10)).Single();
+        batch.Deltas.Should().HaveCount(60, "every tag is queued, offline and without a license key");
+        await outbox.DisposeAsync();
+    }
+
     private LunaLinkOutbox CreateOutbox(long maxBytes = 16 * 1024 * 1024) => new(
         Options.Create(new LunaLinkOptions { OutboxMaxBytes = maxBytes, OutboxRetentionDays = 7 }),
         NullLogger<LunaLinkOutbox>.Instance);
