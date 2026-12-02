@@ -166,7 +166,7 @@ public sealed class LunaLinkNodeTracker
         cmd.SeqRef = unchecked((uint)Interlocked.Increment(ref _writeSequence));
         if (!_nodes.TryGetValue(nodeId, out var state) || !state.Connection.IsAlive)
         {
-            _logger.LogWarning("LunaLinkNodeTracker: Cannot send write to node '{NodeId}' — not connected.", nodeId);
+            _logger.LogWarning("LunaLinkNodeTracker: Cannot send write to node '{NodeId}': not connected.", nodeId);
             return new TagWriteAckMessage { CommandId = cmd.CommandId, Status = LunaLinkWriteStatus.Unknown };
         }
 
