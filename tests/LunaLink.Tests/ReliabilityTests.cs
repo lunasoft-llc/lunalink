@@ -266,6 +266,17 @@ public sealed class ReliabilityTests
         }
     }
 
+    // Found by the fuzz harness: a nil payload or a nil array element decoded to null and crashed handlers.
+    [Fact]
+    public void Decoder_RejectsNilMessagesAndNilElements()
+    {
+        FluentActions.Invoking(() => LunaLinkSerializer.Deserialize<TagDeltaMessage>([0xC0], LunaLinkFlags.None))
+            .Should().Throw<InvalidDataException>();
+        var nilItem = MessagePackSerializer.Serialize(new object?[] { new object?[] { null }, 0L, 1L, false });
+        FluentActions.Invoking(() => LunaLinkSerializer.Deserialize<TagDeltaMessage>(nilItem, LunaLinkFlags.None))
+            .Should().Throw<InvalidDataException>();
+    }
+
     private static void Expect(Action action)
     {
         try { action(); }

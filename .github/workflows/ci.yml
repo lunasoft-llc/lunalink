@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build
+        run: dotnet build LunaLink.csproj -c Release
+      - name: Test
+        run: dotnet test tests/LunaLink.Tests/LunaLink.Tests.csproj -c Release
+      - name: Conformance self-test (reference master and node)
+        run: dotnet run --project tools/LunaLink.Conformance -c Release -- self-test --report conformance-report.json
+      - name: Fuzz corpus regression
+        run: dotnet run --project tools/LunaLink.Fuzz -c Release -- corpus tools/LunaLink.Fuzz/corpus
+      - name: Fuzz smoke run (in-process mutation, 2 minutes)
+        run: dotnet run --project tools/LunaLink.Fuzz -c Release -- random 120
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-report
+          path: conformance-report.json
+
+  libfuzzer:
+    # Coverage-guided fuzzing with SharpFuzz and libFuzzer, weekly and on demand.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install SharpFuzz and libfuzzer-dotnet
+        run: |
+          dotnet tool install --global SharpFuzz.CommandLine
+          curl -sSL -o libfuzzer-dotnet https://github.com/Metalnem/libfuzzer-dotnet/releases/latest/download/libfuzzer-dotnet-ubuntu
+          chmod +x libfuzzer-dotnet
+      - name: Build and instrument
+        run: |
+          dotnet publish tools/LunaLink.Fuzz -c Release -o fuzz-out
+          sharpfuzz fuzz-out/LunaLink.dll
+      - name: Fuzz for 20 minutes
+        run: |
+          mkdir -p findings
+          cp -r tools/LunaLink.Fuzz/corpus work-corpus
+          ./libfuzzer-dotnet --target_path=fuzz-out/lunalink-fuzz --target_arg=libfuzzer \
+            -max_total_time=1200 -timeout=10 -artifact_prefix=findings/ work-corpus
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-findings
+          path: findings/

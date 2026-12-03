@@ -23,6 +23,10 @@
     <None Include="icon.png" Pack="true" PackagePath="\" />
     <Compile Remove="tests\**\*.cs" />
     <None Remove="tests\**\*" />
+    <Compile Remove="tools\**\*.cs" />
+    <None Remove="tools\**\*" />
+    <Compile Remove="extensions\**\*.cs" />
+    <None Remove="extensions\**\*" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="MessagePack" Version="3.1.9" />

@@ -39,13 +39,65 @@ public static class LunaLinkSerializer
     /// <summary>Decodes a payload; <paramref name="lz4Block"/> selects the portable container (spec section 4.2.1).</summary>
     public static T Deserialize<T>(byte[] payload, LunaLinkFlags flags, bool lz4Block)
     {
-        if ((flags & LunaLinkFlags.Compressed) != 0)
-        {
-            var decompressed = lz4Block ? DecodeLz4Block(payload) : LZ4Pickler.Unpickle(payload);
-            return MessagePackSerializer.Deserialize<T>(decompressed);
-        }
+        var raw = (flags & LunaLinkFlags.Compressed) != 0
+            ? (lz4Block ? DecodeLz4Block(payload) : LZ4Pickler.Unpickle(payload))
+            : payload;
+        var message = MessagePackSerializer.Deserialize<T>(raw);
+        Validate(message);
+        return message;
+    }
 
-        return MessagePackSerializer.Deserialize<T>(payload);
+    // A peer can send nil where a message or an array element is expected. Reject that at the
+    // decoder so handlers never see a null message or a null item (spec section 13: decode failure).
+    private static void Validate<T>(T message)
+    {
+        switch (message)
+        {
+            case null:
+                throw new InvalidDataException($"Payload decodes to nil instead of {typeof(T).Name}.");
+            case TagDeltaMessage m:
+                m.Deltas ??= [];
+                RequireItems(m.Deltas, nameof(TagDeltaMessage.Deltas));
+                if (m.Events != null) RequireItems(m.Events, nameof(TagDeltaMessage.Events));
+                break;
+            case SnapshotRespMessage m:
+                m.Tags ??= [];
+                RequireItems(m.Tags, nameof(SnapshotRespMessage.Tags));
+                break;
+            case HistoryBatchMessage m:
+                m.Samples ??= [];
+                RequireItems(m.Samples, nameof(HistoryBatchMessage.Samples));
+                break;
+            case BrowseRespMessage m:
+                m.Tags ??= [];
+                RequireItems(m.Tags, nameof(BrowseRespMessage.Tags));
+                break;
+            case HeartbeatMessage m:
+                m.Devices ??= [];
+                m.Tags ??= [];
+                RequireItems(m.Devices, nameof(HeartbeatMessage.Devices));
+                RequireItems(m.Tags, nameof(HeartbeatMessage.Tags));
+                break;
+            case HelloMessage m:
+                m.Capabilities ??= [];
+                RequireItems(m.Capabilities, nameof(HelloMessage.Capabilities));
+                break;
+            case HelloAckMessage m:
+                m.Capabilities ??= [];
+                m.SupportedVersions ??= [];
+                RequireItems(m.Capabilities, nameof(HelloAckMessage.Capabilities));
+                break;
+            case SubscribeMessage m:
+                m.TagIds ??= [];
+                RequireItems(m.TagIds, nameof(SubscribeMessage.TagIds));
+                break;
+        }
+    }
+
+    private static void RequireItems<TItem>(TItem[] items, string field)
+    {
+        foreach (var item in items)
+            if (item is null) throw new InvalidDataException($"{field} contains a nil element.");
     }
 
     /// <summary>Encodes the portable container: ULEB128 uncompressed length followed by a raw LZ4 block.</summary>
