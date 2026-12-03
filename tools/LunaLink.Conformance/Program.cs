@@ -93,7 +93,7 @@ async Task<int> SelfTestAsync(CancellationToken ct)
     var nodeOptions = new LunaLinkOptions
     {
         MasterHost = "127.0.0.1", Port = nodePort, NodeId = "reference-node", NodeName = "reference-node", AuthToken = "conformance",
-        ReconnectDelaySeconds = 1, MaxRetryDelaySeconds = 1, AckTimeoutSeconds = 30, DeliveryWindow = 4,
+        ReconnectDelaySeconds = 1, MaxRetryDelaySeconds = 1, DeliveryWindow = 4,
         CommandStatePath = Path.Combine(dir, "commands.db")
     };
     var options = Options.Create(nodeOptions);

@@ -173,11 +173,14 @@ internal sealed class NodeSuite(int port, string? token, TimeSpan timeout, Repor
         {
             var outstanding = new List<long>();
             var max = 0;
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(Math.Min(10, timeout.TotalSeconds));
+            // Withhold acks for 3 s, below the 5 s reference ACK timeout, so a node does not reconnect meanwhile.
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(3);
             // Withhold acks: the node must stop at the window.
             while (DateTime.UtcNow < deadline)
             {
-                var d = await NextDeltaAsync(TimeSpan.FromSeconds(3), ct);
+                var left = deadline - DateTime.UtcNow;
+                if (left <= TimeSpan.Zero) break;
+                var d = await NextDeltaAsync(left, ct);
                 if (d is null) break;
                 outstanding.Add(d.NodeSequence);
                 max = Math.Max(max, outstanding.Distinct().Count());
