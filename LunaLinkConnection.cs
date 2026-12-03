@@ -128,6 +128,42 @@ public sealed class LunaLinkConnection : IAsyncDisposable
         await CloseAsync(TimeSpan.FromSeconds(1));
     }
 
+    // Called by the reader loop only (no concurrent read): queue Error, let the writer flush it,
+    // half-close and discard unread input so the peer receives the Error instead of a reset.
+    private async Task CloseFromReaderAsync(LunaLinkErrorCode code, string message)
+    {
+        SetCloseReason(LunaLinkDisconnectReason.ProtocolError);
+        try
+        {
+            var (payload, _) = LunaLinkSerializer.Serialize(new ErrorMessage { Code = (int)code, Message = message.Length <= 200 ? message : message[..200] },
+                new LunaLinkPeerCapabilities(false, LunaLinkCapabilities.MinMaxPayloadBytes));
+            _sendQueue.Writer.TryWrite((BuildFrame(LunaLinkMessageType.Error, payload), null));
+            _sendQueue.Writer.TryComplete();
+            if (_writerTask != null)
+            {
+                try { await _writerTask.WaitAsync(TimeSpan.FromSeconds(1)); } catch (TimeoutException) { }
+            }
+            if (_stream is System.Net.Sockets.NetworkStream ns)
+            {
+                ns.Socket.Shutdown(System.Net.Sockets.SocketShutdown.Send);
+                var sink = new byte[4096];
+                var until = DateTime.UtcNow.AddMilliseconds(500);
+                while (DateTime.UtcNow < until)
+                {
+                    using var cts = new CancellationTokenSource(until - DateTime.UtcNow);
+                    int n;
+                    try { n = await ns.ReadAsync(sink, cts.Token); } catch { break; }
+                    if (n == 0) break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "LunaLink [{Remote}]: Error frame could not be delivered.", RemoteEndpoint);
+        }
+        MarkDisconnected();
+    }
+
     // Send a frame; if RequiresAck, awaits acknowledgment (max 3s)
     public async Task SendAsync(LunaLinkFrame frame, CancellationToken ct = default)
     {
@@ -202,14 +238,14 @@ public sealed class LunaLinkConnection : IAsyncDisposable
                         out var msgType, out var flags, out var seq, out var payloadLen))
                 {
                     _logger.LogWarning("LunaLink [{Remote}]: Invalid frame header. Disconnecting.", RemoteEndpoint);
-                    _ = SendErrorAndCloseAsync(LunaLinkErrorCode.BadMagic, "Frame does not start with the LLNK magic.");
+                    await CloseFromReaderAsync(LunaLinkErrorCode.BadMagic, "Frame does not start with the LLNK magic.");
                     break;
                 }
 
                 if (payloadLen > MaxReceivePayloadBytes)
                 {
                     _logger.LogWarning("LunaLink [{Remote}]: Payload too large ({Len} bytes). Disconnecting.", RemoteEndpoint, payloadLen);
-                    _ = SendErrorAndCloseAsync(LunaLinkErrorCode.FrameTooLarge,
+                    await CloseFromReaderAsync(LunaLinkErrorCode.FrameTooLarge,
                         $"Payload of {payloadLen} bytes exceeds the limit of {MaxReceivePayloadBytes} bytes.");
                     break;
                 }
@@ -238,7 +274,7 @@ public sealed class LunaLinkConnection : IAsyncDisposable
                 if (Array.IndexOf(LunaLinkFrame.SupportedVersions, ver) < 0 && msgType != LunaLinkMessageType.Hello)
                 {
                     _logger.LogWarning("LunaLink [{Remote}]: Unsupported frame version {Version}. Disconnecting.", RemoteEndpoint, ver);
-                    _ = SendErrorAndCloseAsync(LunaLinkErrorCode.UnsupportedVersion, $"Frame version {ver} is not supported.");
+                    await CloseFromReaderAsync(LunaLinkErrorCode.UnsupportedVersion, $"Frame version {ver} is not supported.");
                     break;
                 }
 

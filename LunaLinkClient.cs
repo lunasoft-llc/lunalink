@@ -274,6 +274,10 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         {
             _registered = false;
             _logger.LogWarning("LunaLink Client: Disconnected from master.");
+            // Batches in flight on this connection can no longer be acknowledged: fail them now
+            // instead of waiting for the ACK timeout, so replay restarts on the next connection.
+            foreach (var pending in _pendingDeltaAcks.Values)
+                pending.TrySetException(new IOException("LunaLink Client: Connection closed before ACK was received."));
         };
         connection.Start();
 

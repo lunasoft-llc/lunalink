@@ -685,6 +685,8 @@ The master persists, per NodeId, the highest NodeSequence it has fully processed
 | `s > last + 1` and `IsResyncBaseline = false` | Record gap, discard | `Accepted = false`, `ExpectedSequence = last + 1`, `Error` set |
 | `s > last + 1` and `IsResyncBaseline = true` | Process, store `last = s`, clear gap | `Accepted = true`, `ExpectedSequence = s + 1` |
 
+If processing fails (the application or the inbox store throws), nothing is stored and the master answers `Accepted = false`, `ExpectedSequence = s`, `Error = "processing-failed"`. The node keeps the batch and sends it again after its retry delay.
+
 "No `last` stored" happens on the first contact with a node, or after the master's inbox was reset. The first sequence received becomes the baseline.
 
 ### 8.3 Delivery semantics

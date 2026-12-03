@@ -21,11 +21,16 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
     internal ILunaLinkFaultInjector? FaultInjector { get; set; }
 
     public LunaLinkOutbox(IOptions<LunaLinkOptions> options, ILogger<LunaLinkOutbox> logger)
+        : this(options, logger, null)
+    {
+    }
+
+    /// <summary>Creates an outbox at <paramref name="path"/>; null uses <c>outbox.db</c> in the data directory.</summary>
+    public LunaLinkOutbox(IOptions<LunaLinkOptions> options, ILogger<LunaLinkOutbox> logger, string? path)
     {
         _options = options.Value;
         _logger = logger;
-        var dataDir = LunaLinkPaths.DataDirectory;
-        _dbPath = Path.Combine(dataDir, "outbox.db");
+        _dbPath = string.IsNullOrWhiteSpace(path) ? Path.Combine(LunaLinkPaths.DataDirectory, "outbox.db") : path;
     }
 
     public async Task InitializeAsync(CancellationToken ct = default)

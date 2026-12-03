@@ -572,7 +572,7 @@ public sealed class LunaLinkServer : BackgroundService
                     nodeId,
                     msg.NodeSequence);
                 LunaLinkTelemetry.ResyncsAccepted.Add(1);
-                await ProcessAndCommitAsync(conn, node, msg, deltas, ct);
+                if (!await TryProcessAndCommitAsync(conn, node, msg, deltas, ct)) return;
                 _nodeTracker.ResolveSequenceGap(nodeId);
                 await SendDeltaAckAsync(conn, msg.NodeSequence, true, msg.NodeSequence + 1, false, null, ct);
                 return;
@@ -583,7 +583,7 @@ public sealed class LunaLinkServer : BackgroundService
         }
 
         if (msg.IsResyncBaseline) LunaLinkTelemetry.ResyncsAccepted.Add(1);
-        await ProcessAndCommitAsync(conn, node, msg, deltas, ct);
+        if (!await TryProcessAndCommitAsync(conn, node, msg, deltas, ct)) return;
         await SendDeltaAckAsync(conn, msg.NodeSequence, true, msg.NodeSequence + 1, false, null, ct);
 
         // Spec section 7.3: forward the values to other nodes that subscribed to them.
@@ -602,6 +602,23 @@ public sealed class LunaLinkServer : BackgroundService
                 sourceNodeId, onlyMasterDeltaNodes: true, ct);
         }
         catch (Exception ex) { _logger.LogWarning(ex, "LunaLink: forwarding values of node {NodeId} failed.", sourceNodeId); }
+    }
+
+    // Spec section 8.2: when the application or the inbox fails, nothing was committed. The batch is
+    // refused with ExpectedSequence equal to its own sequence, and the node sends it again.
+    private async Task<bool> TryProcessAndCommitAsync(LunaLinkConnection conn, NodeState? node, TagDeltaMessage msg, TagDeltaItem[] deltas, CancellationToken ct)
+    {
+        try
+        {
+            await ProcessAndCommitAsync(conn, node, msg, deltas, ct);
+            return true;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogError(ex, "LunaLink: Processing batch {Sequence} of node {NodeId} failed; the node will retry.", msg.NodeSequence, conn.NodeId);
+            await SendDeltaAckAsync(conn, msg.NodeSequence, false, msg.NodeSequence, false, "processing-failed", ct);
+            return false;
+        }
     }
 
     private async Task ProcessAndCommitAsync(LunaLinkConnection conn, NodeState? node, TagDeltaMessage msg, TagDeltaItem[] deltas, CancellationToken ct)
