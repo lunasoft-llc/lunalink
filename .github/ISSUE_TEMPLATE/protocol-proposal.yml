@@ -1,0 +1,47 @@
+name: Protocol proposal
+description: Propose a change or addition to the LunaLink protocol specification
+title: "[Proposal] "
+labels: ["protocol-proposal"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Proposals follow section 17 of docs/PROTOCOL.md. A proposal is accepted only with a reference implementation and test vectors. New features must be negotiated with a capability token so that older peers keep working.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What can a deployment not do today, or what goes wrong? Include real numbers where you have them.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Messages, fields (with MessagePack keys), capability token and behaviour on both sides.
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility
+      description: How do 1.x and 2.x peers that do not know the token behave? Does anything get deprecated?
+    validations:
+      required: true
+  - type: input
+    id: token
+    attributes:
+      label: Capability token
+      description: Standard tokens are assigned in the spec. For a private extension use the x-<vendor>- prefix instead of a proposal.
+  - type: textarea
+    id: vectors
+    attributes:
+      label: Test vectors and reference implementation
+      description: Link to a branch or pull request, and the bytes for at least one example.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I read sections 16 (capability registry) and 17 (versioning and deprecation) of the specification.
+          required: true

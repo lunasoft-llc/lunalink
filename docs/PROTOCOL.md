@@ -393,7 +393,7 @@ So that unauthenticated peers cannot exhaust the master, the reference master ap
 |---|---|---|
 | Unauthenticated connections per remote IP | 32 | The **oldest** unauthenticated connection from that IP is closed, so a valid node can always get in |
 | Unauthenticated connections in total | 512 | The oldest unauthenticated connection overall is closed |
-| Failed `Hello` attempts per remote IP | 5 within 60 s | The IP is locked out for 2 s, doubling on each further failure up to 300 s. A connection from a locked-out IP gets `Error` code `6` (`rate-limited`) and is closed. |
+| Failed `Hello` attempts per remote IP | 5 within 60 s | The IP is locked out for 2 s, doubling on each further failure up to 300 s. A connection from a locked-out IP gets `Error` code `6` (`rate-limited`) and is closed. On a TLS listener the lockout is applied before the TLS handshake, so the connection is closed without `Error`. |
 
 Every rejection is logged with its reason and remote address.
 
@@ -446,7 +446,7 @@ A receiver MUST ignore frames with an unknown MessageType.
 | 3 | Accepted | bool | false | Whether the session is established |
 | 4 | RejectReason | str / nil | nil | Set when `Accepted = false` |
 | 5 | Capabilities | array of str | `[]` | Capabilities the master honours for this node, starting with `caps-v1` (section 6.4). Empty from masters without negotiation support. |
-| 6 | SupportedVersions | array of uint8 | `[]` | Frame versions the master accepts. Always set by a 2.0 master; required when `RejectReason` is `unsupported-version`. |
+| 6 | SupportedVersions | bin | empty | Frame versions the master accepts, one byte each (for example `c4 01 01` for `[1]`). Always set by a 2.0 master; required when `RejectReason` is `unsupported-version`. Decoders SHOULD also accept an array of integers. |
 
 ### 7.3 TagDelta (`0x03`)
 
@@ -1001,3 +1001,43 @@ One Float32 value 21.5, quality Good, tag `00112233-4455-6677-8899-aabbccddeeff`
 | 70 000 zero bytes | 290 | `c0 53 10 01 00 …` | Diff width 4, Diff = 69 715, LZ4 block of 285 bytes |
 | 300 random bytes | 301 | `00 …` | Diff width 0, data stored uncompressed |
 | `TagDelta` with 20 items (787 bytes) | 59 | `80 db 02 …` | Diff = 731, LZ4 block of 56 bytes, sent with `Compressed` flag |
+
+### A.9 Goodbye frame
+
+`Goodbye { Reason = "stop" }`, transport sequence 7:
+
+```
+4c 4c 4e 4b 01 12 00 00 00 00 07 00 00 00 06   header (type 0x12, payload 6 bytes)
+91 a4 73 74 6f 70                               [ "stop" ]
+86 2f                                           CRC16 0x862f
+```
+
+### A.10 Error frame
+
+`Error { Code = 4, Message = "unsupported version" }`, transport sequence 1:
+
+`4c 4c 4e 4b 01 0b 00 00 00 00 01 00 00 00 16 92 04 b3 75 6e 73 75 70 70 6f 72 74 65 64 20 76 65 72 73 69 6f 6e 5d 79`
+
+Payload: `92` (array of 2), `04` (code), `b3` + 19 bytes of text. CRC16 `0x5d79`.
+
+### A.11 HelloAck rejecting an unsupported version
+
+`HelloAck { AssignedNodeId = "", ServerTimeMs = 0, HeartbeatIntervalSeconds = 5, Accepted = false, RejectReason = "unsupported-version", Capabilities = [], SupportedVersions = [1] }`:
+
+`97 a0 00 05 c2 b3 75 6e 73 75 70 70 6f 72 74 65 64 2d 76 65 72 73 69 6f 6e 90 c4 01 01`
+
+`SupportedVersions` is a MessagePack bin (`c4 01 01`), not an array.
+
+### A.12 `lz4-block` container
+
+Input: the ASCII text `"LunaLink "` repeated 8 times (72 bytes).
+
+`48 9f 4c 75 6e 61 4c 69 6e 6b 20 09 00 27 50 4c 69 6e 6b 20`
+
+`48` is the ULEB128 length 72. The rest (19 bytes) is one standard LZ4 block: token `9f` (9 literals, then a match whose length continues in the next byte), the literals `LunaLink `, match offset `09 00`, length byte `27`, and the last five bytes as literals (token `50`). Any LZ4 library's block decompressor (for example `LZ4_decompress_safe` with an output size of 72) reproduces the input.
+
+### A.13 EventItem
+
+`EventItem { EventId = 00112233-4455-6677-8899-aabbccddeeff, SourceTagId = nil, Severity = 800, Message = "Pressure high", TimestampMs = 1767225600000, Category = nil, RequiresAck = true, Active = true }`:
+
+`98 c4 10 33 22 11 00 55 44 77 66 88 99 aa bb cc dd ee ff c0 cd 03 20 ad 50 72 65 73 73 75 72 65 20 68 69 67 68 cf 00 00 01 9b 76 da a8 00 c0 c3 c3`
