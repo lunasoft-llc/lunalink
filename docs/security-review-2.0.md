@@ -14,7 +14,7 @@ Each fix has a regression test in `tests/LunaLink.Tests/SecurityReviewTests.cs`.
 
 ## Findings and status
 
-| ID | Severity | Finding | Status in 2.0.0 |
+| ID | Severity | Finding | Status |
 |---|---|---|---|
 | H1 | High | The K4os `LZ4Pickler` length field was trusted: a 30-byte frame sent before `Hello` made the master allocate up to 2 GiB. | **Fixed.** The library decodes the container itself and checks the announced size against the receive limit before allocating. Before `Hello` the limit is 64 KiB. |
 | H2 | High | A name pattern in `OwnedTags` authorized any TagId sent with a matching name, so a node could publish values for another node's TagId. Events were not checked at all. | **Fixed.** The TagId is bound to the first node that publishes it under an owned name; a TagId bound to, or explicitly listed for, another node is refused. Bindings persist in the inbox. Event `SourceTagId` is checked too (spec 11.2). |
