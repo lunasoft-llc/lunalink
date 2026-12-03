@@ -25,6 +25,8 @@ public sealed class HelloAckMessage
     [Key(4)] public string? RejectReason { get; set; }
     /// <summary>Capabilities the master honours for this node. Contains <c>caps-v1</c> when negotiation is supported.</summary>
     [Key(5)] public string[] Capabilities { get; set; } = [];
+    /// <summary>Frame versions the master accepts (spec section 7.2).</summary>
+    [Key(6)] public byte[] SupportedVersions { get; set; } = [];
 }
 
 // ── TAG_DELTA (both directions) ────────────────────────────────────────
@@ -35,6 +37,22 @@ public sealed class TagDeltaMessage
     [Key(1)] public long BatchTimestampMs { get; set; }
     [Key(2)] public long NodeSequence { get; set; }
     [Key(3)] public bool IsResyncBaseline { get; set; }
+    /// <summary>Events carried in this batch (spec section 8.7). Only with <c>events-v1</c>.</summary>
+    [Key(4)] public EventItem[]? Events { get; set; }
+}
+
+/// <summary>A discrete event on the wire (spec section 5.6).</summary>
+[MessagePackObject]
+public sealed class EventItem
+{
+    [Key(0)] public byte[] EventId { get; set; } = [];
+    [Key(1)] public byte[]? SourceTagId { get; set; }
+    [Key(2)] public ushort Severity { get; set; }
+    [Key(3)] public string Message { get; set; } = "";
+    [Key(4)] public long TimestampMs { get; set; }
+    [Key(5)] public string? Category { get; set; }
+    [Key(6)] public bool RequiresAck { get; set; }
+    [Key(7)] public bool Active { get; set; } = true;
 }
 
 [MessagePackObject]
@@ -162,6 +180,43 @@ public sealed class ErrorMessage
 {
     [Key(0)] public int Code { get; set; }
     [Key(1)] public string Message { get; set; } = "";
+}
+
+// ── GOODBYE (Node → Master) ───────────────────────────────────────────
+[MessagePackObject]
+public sealed class GoodbyeMessage
+{
+    [Key(0)] public string? Reason { get; set; }
+}
+
+// ── BROWSE (Master ↔ Node) ────────────────────────────────────────────
+[MessagePackObject]
+public sealed class BrowseReqMessage
+{
+    [Key(0)] public string RequestId { get; set; } = "";
+    [Key(1)] public int Offset { get; set; }
+    [Key(2)] public int MaxItems { get; set; }
+    [Key(3)] public string? PathPrefix { get; set; }
+}
+
+[MessagePackObject]
+public sealed class BrowseRespMessage
+{
+    [Key(0)] public string RequestId { get; set; } = "";
+    [Key(1)] public LunaLinkTagInventory[] Tags { get; set; } = [];
+    [Key(2)] public bool HasMore { get; set; }
+    [Key(3)] public int NextOffset { get; set; }
+    [Key(4)] public string? Error { get; set; }
+}
+
+// ── EVENT_ACK (Master → Node) ─────────────────────────────────────────
+[MessagePackObject]
+public sealed class EventAckMessage
+{
+    [Key(0)] public byte[] EventId { get; set; } = [];
+    [Key(1)] public string? AckedBy { get; set; }
+    [Key(2)] public long AckedAtMs { get; set; }
+    [Key(3)] public string? Comment { get; set; }
 }
 
 // ── PING / PONG ────────────────────────────────────────────────────────

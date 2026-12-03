@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Net.Sockets;
@@ -19,7 +20,7 @@ namespace LunaLink;
 /// <summary>
 /// LunaLink Node Client: connects to a Master and streams tag deltas.
 /// Runs as a BackgroundService on edge nodes.
-/// Handles reconnection, heartbeat, and offline outbox replay.
+/// Handles reconnection, failover, heartbeat, and offline outbox replay.
 /// </summary>
 public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 {
@@ -28,13 +29,12 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
     private readonly ILunaLinkClientCallback _callback;
     private readonly LunaLinkOutbox _outbox;
     private LunaLinkConnection? _connection;
-    private bool _registered;
+    private volatile bool _registered;
     private readonly SemaphoreSlim _replayLock = new(1, 1);
     private readonly SemaphoreSlim _reconfigureLock = new(1, 1);
     private readonly ConcurrentDictionary<long, TaskCompletionSource<TagDeltaAckMessage>> _pendingDeltaAcks = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<HistoryBatchAckMessage>> _pendingHistoryAcks = new();
     private readonly SemaphoreSlim _historySyncLock = new(1, 1);
-
 
     private DateTime _lastCpuTime = DateTime.MinValue;
     private TimeSpan _lastProcessorTime;
@@ -47,8 +47,35 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
     private long _historyTotalSamples;
     private volatile bool _historySyncActive;
     private string? _historySyncError;
+    private int _endpointIndex;
+    private volatile bool _advanceEndpoint;
+    private int _heartbeatIntervalSeconds = 5;
+    private LunaLinkPeerCapabilities _granted = new(true, LunaLinkFrame.MaxPayloadSize);
 
     public bool IsConnected => _connection?.IsAlive ?? false;
+
+    /// <summary>True once the master accepted the session.</summary>
+    public bool IsRegistered => _registered && IsConnected;
+
+    /// <summary>Features the current master granted in HelloAck.</summary>
+    public LunaLinkPeerCapabilities GrantedCapabilities => _granted;
+
+    /// <summary>Endpoint of the master this node is connected to or trying, as <c>host:port</c>.</summary>
+    public string? CurrentMasterEndpoint { get; private set; }
+
+    /// <summary>Outbox statistics as of the last heartbeat (used by metrics and health checks).</summary>
+    public LunaLinkOutboxStats LastOutboxStats { get; private set; } = new(0, 0, 0, 0);
+
+    /// <summary>Historian samples still to be sent.</summary>
+    public long HistoryRemainingSamples => Interlocked.Read(ref _historyRemainingSamples);
+
+    /// <summary>Test-only fault injection, applied to every connection and the outbox.</summary>
+    internal ILunaLinkFaultInjector? FaultInjector
+    {
+        get => _faultInjector;
+        set { _faultInjector = value; _outbox.FaultInjector = value; }
+    }
+    private ILunaLinkFaultInjector? _faultInjector;
 
     public LunaLinkClient(
         ILogger<LunaLinkClient> logger,
@@ -60,6 +87,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         _options = options.Value;
         _callback = callback;
         _outbox = outbox;
+        LunaLinkTelemetry.Register(this);
     }
 
     /// <summary>
@@ -74,13 +102,14 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         await _reconfigureLock.WaitAsync(cancellationToken);
         try
         {
+            await SayGoodbyeAsync("reconfigure");
             if (_connection is not null)
             {
                 await _connection.DisposeAsync();
                 _connection = null;
             }
 
-            await StopAsync(cancellationToken);
+            await base.StopAsync(cancellationToken);
             _registered = false;
             foreach (var pending in _pendingDeltaAcks.Values)
                 pending.TrySetCanceled(cancellationToken);
@@ -88,12 +117,12 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
             configure(_options);
             _options.LoadCertificates();
+            _endpointIndex = 0;
 
             await StartAsync(CancellationToken.None);
             _logger.LogInformation(
-                "LunaLink Client reconfigured. Target: {Host}:{Port}",
-                _options.MasterHost,
-                _options.Port);
+                "LunaLink Client reconfigured. Target: {Endpoints}",
+                string.Join(", ", _options.ResolveMasterEndpoints().Select(e => $"{e.Host}:{e.Port}")));
         }
         finally
         {
@@ -101,33 +130,74 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         }
     }
 
+    /// <summary>Sends <c>Goodbye</c> (spec section 7.17) when negotiated, then stops.</summary>
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await SayGoodbyeAsync("service-stop");
+        await base.StopAsync(cancellationToken);
+    }
+
+    private async Task SayGoodbyeAsync(string reason)
+    {
+        var conn = _connection;
+        if (conn?.IsAlive != true || !_registered || !_granted.Goodbye) return;
+        try
+        {
+            await conn.SendAsync(conn.BuildMessageFrame(LunaLinkMessageType.Goodbye, new GoodbyeMessage { Reason = reason }));
+            await conn.CloseAsync(TimeSpan.FromSeconds(1));
+            _logger.LogInformation("LunaLink Client: Said goodbye to the master ({Reason}).", reason);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "LunaLink Client: Goodbye could not be sent.");
+        }
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         InitializeNodeIdentity();
         await _outbox.InitializeAsync(stoppingToken);
-        _logger.LogInformation("LunaLink Client started. Target: {Host}:{Port}", _options.MasterHost, _options.Port);
+        var endpoints = _options.ResolveMasterEndpoints();
+        _logger.LogInformation("LunaLink Client started. Masters: {Endpoints}",
+            string.Join(", ", endpoints.Select(e => $"{e.Host}:{e.Port}")));
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            endpoints = _options.ResolveMasterEndpoints();
+            var (host, port) = endpoints[_endpointIndex % endpoints.Length];
+            CurrentMasterEndpoint = $"{host}:{port}";
+            _advanceEndpoint = false;
             try
             {
-                _logger.LogInformation("LunaLink: Attempting to connect to Master at {Host}:{Port}...", _options.MasterHost, _options.Port);
-                await ConnectAndRunAsync(stoppingToken);
+                _logger.LogInformation("LunaLink: Attempting to connect to Master at {Host}:{Port}...", host, port);
+                await ConnectAndRunAsync(host, port, stoppingToken);
             }
-            catch (OperationCanceledException) { break; }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
                 var msg = ex is SocketException ? "Master not reachable" : ex.Message;
-                _logger.LogWarning("LunaLink: Connection failed ({Message}). Retrying in {Delay}s...", msg, _options.ReconnectDelaySeconds);
+                _logger.LogWarning("LunaLink: Connection to {Host}:{Port} failed ({Message}).", host, port, msg);
                 _registered = false;
-
-                await Task.Delay(TimeSpan.FromSeconds(_options.ReconnectDelaySeconds), stoppingToken)
-                    .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                _advanceEndpoint = true;
             }
+
+            if (stoppingToken.IsCancellationRequested) break;
+            // Spec section 8.8: on failure or "leased-by-other-master", try the next master.
+            if (_advanceEndpoint && endpoints.Length > 1)
+            {
+                _endpointIndex = (_endpointIndex + 1) % endpoints.Length;
+                var next = endpoints[_endpointIndex];
+                _logger.LogWarning("LunaLink: Failing over to master {Host}:{Port}.", next.Host, next.Port);
+                // Trying the next master of a pair right away keeps failover short.
+                if (_endpointIndex != 0) continue;
+            }
+            _logger.LogInformation("LunaLink: Reconnecting in {Delay}s...", _options.ReconnectDelaySeconds);
+            await Task.Delay(TimeSpan.FromSeconds(_options.ReconnectDelaySeconds), stoppingToken)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 
-    private async Task ConnectAndRunAsync(CancellationToken ct)
+    private async Task ConnectAndRunAsync(string host, int port, CancellationToken ct)
     {
         // The socket and connection belong to this attempt. They are closed however it ends (stop, failed
         // handshake, dropped link), so a stopped client never leaves the master believing the node is online.
@@ -135,9 +205,9 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         LunaLinkConnection? connection = null;
         try
         {
-            connection = await ConnectAsync(tcp, ct);
+            connection = await ConnectAsync(tcp, host, port, ct);
             while (connection.IsAlive && !ct.IsCancellationRequested)
-                await Task.Delay(500, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                await Task.Delay(200, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
         finally
         {
@@ -146,9 +216,28 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         }
     }
 
-    private async Task<LunaLinkConnection> ConnectAsync(TcpClient tcp, CancellationToken ct)
+    private async Task<LunaLinkConnection> ConnectAsync(TcpClient tcp, string host, int port, CancellationToken ct)
     {
-        await tcp.ConnectAsync(_options.MasterHost!, _options.Port, ct);
+        using (var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            connectTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+            try { await tcp.ConnectAsync(host, port, connectTimeout.Token); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new SocketException((int)SocketError.TimedOut);
+            }
+        }
+        if (_options.EnableTcpKeepAlive)
+        {
+            try
+            {
+                tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                tcp.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 10);
+                tcp.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 5);
+                tcp.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+            }
+            catch (Exception ex) { _logger.LogDebug(ex, "LunaLink Client: TCP keepalive could not be enabled."); }
+        }
 
         Stream stream = tcp.GetStream();
         if (_options.UseTls)
@@ -156,7 +245,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             var ssl = new SslStream(stream, false, ValidateServerCertificate);
             await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
-                TargetHost = _options.MasterHost,
+                TargetHost = host,
                 EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls13,
                 ClientCertificates = _options.ClientCertificate != null
                     ? [_options.ClientCertificate] : null
@@ -164,34 +253,45 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             stream = ssl;
         }
 
-        var connection = new LunaLinkConnection(stream, _options.MasterHost!, _logger)
+        var connection = new LunaLinkConnection(stream, $"{host}:{port}", _logger)
         {
             MaxReceivePayloadBytes = Math.Clamp(_options.MaxReceivePayloadBytes,
-                LunaLinkCapabilities.MinMaxPayloadBytes, LunaLinkFrame.MaxPayloadSize)
+                LunaLinkCapabilities.MinMaxPayloadBytes, LunaLinkFrame.MaxPayloadSize),
+            IsTls = _options.UseTls,
+            FaultInjector = _faultInjector
         };
         _connection = connection;
+        _granted = new LunaLinkPeerCapabilities(true, LunaLinkFrame.MaxPayloadSize);
         _connectedAt = DateTimeOffset.UtcNow;
-        if (_hasConnected) Interlocked.Increment(ref _reconnectCount);
+        if (_hasConnected)
+        {
+            Interlocked.Increment(ref _reconnectCount);
+            LunaLinkTelemetry.Reconnects.Add(1);
+        }
         _hasConnected = true;
-        connection.FrameReceived += frame => OnFrameReceived(frame, ct);
+        connection.FrameReceived += frame => OnFrameReceived(connection, frame, ct);
         connection.Disconnected += () =>
         {
             _registered = false;
             _logger.LogWarning("LunaLink Client: Disconnected from master.");
+            // Batches in flight on this connection can no longer be acknowledged: fail them now
+            // instead of waiting for the ACK timeout, so replay restarts on the next connection.
+            foreach (var pending in _pendingDeltaAcks.Values)
+                pending.TrySetException(new IOException("LunaLink Client: Connection closed before ACK was received."));
         };
         connection.Start();
 
         // Register with master
-        await SendHelloAsync(ct);
+        await SendHelloAsync(connection, ct);
 
         // Start loops
-        _ = Task.Run(() => HeartbeatLoop(ct), ct);
-        _ = Task.Run(() => ChaosLoop(ct), ct);
+        _ = Task.Run(() => HeartbeatLoop(connection, ct), ct);
         return connection;
     }
 
-    private async Task SendHelloAsync(CancellationToken ct)
+    private async Task SendHelloAsync(LunaLinkConnection connection, CancellationToken ct)
     {
+        // Hello is never compressed: negotiation has not happened yet.
         var (payload, flags) = LunaLinkSerializer.Serialize(new HelloMessage
         {
             NodeId = _options.NodeId,
@@ -200,43 +300,28 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             Capabilities = LunaLinkCapabilities.BuildNodeCapabilities(_options),
             TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             AuthToken = _options.AuthToken
-        });
+        }, new LunaLinkPeerCapabilities(false, LunaLinkFrame.MaxPayloadSize));
 
-        var frame = _connection!.BuildFrame(LunaLinkMessageType.Hello, payload, flags);
-        await _connection.SendAsync(frame, ct);
+        await connection.SendAsync(connection.BuildFrame(LunaLinkMessageType.Hello, payload, flags), ct);
     }
 
-    private async Task ChaosLoop(CancellationToken ct)
+    private async Task HeartbeatLoop(LunaLinkConnection connection, CancellationToken ct)
     {
-        if (!_options.IsChaosMode) return;
-
-        while (!ct.IsCancellationRequested)
+        while (connection.IsAlive && !ct.IsCancellationRequested)
         {
-            await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-
-            if (_connection?.IsAlive == true)
-            {
-                _logger.LogCritical("🔥 CHAOS MODE: Dropping LunaLink connection for 10 seconds to test outbox buffering!");
-                await _connection.DisposeAsync(); // Force hard disconnect
-                await Task.Delay(TimeSpan.FromSeconds(10), ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            }
-        }
-    }
-
-    private async Task HeartbeatLoop(CancellationToken ct)
-    {
-        while (_connection?.IsAlive == true && !ct.IsCancellationRequested)
-        {
-            await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            if (!_connection?.IsAlive == true) break;
+            await Task.Delay(TimeSpan.FromSeconds(Math.Max(1, _heartbeatIntervalSeconds)), ct)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (!connection.IsAlive || ct.IsCancellationRequested) break;
+            if (!_registered) continue;
 
             try
             {
                 var deviceCount = await _callback.GetConnectedDeviceCountAsync(ct);
                 var inventory = await _callback.GetInventoryAsync(ct);
                 var outbox = await _outbox.GetStatsAsync(ct);
+                LastOutboxStats = outbox;
 
-                var (payload, flags) = LunaLinkSerializer.Serialize(new HeartbeatMessage
+                await connection.SendAsync(connection.BuildMessageFrame(LunaLinkMessageType.Heartbeat, new HeartbeatMessage
                 {
                     TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                     ConnectedDeviceCount = deviceCount,
@@ -258,9 +343,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     HistoryTotalSamples = Interlocked.Read(ref _historyTotalSamples),
                     HistorySyncPercent = GetHistorySyncPercent(),
                     HistorySyncError = _historySyncError
-                });
-                var frame = _connection!.BuildFrame(LunaLinkMessageType.Heartbeat, payload, flags);
-                await _connection.SendAsync(frame, ct);
+                }), ct);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
@@ -282,8 +365,34 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         }).ToArray();
         if (deltaItems.Length == 0) return;
 
+        foreach (var item in deltaItems)
+        {
+            if (LunaLinkValueEncoder.IsArrayType((LunaLinkDataType)item.DataType) && item.ValueBytes.Length > _options.MaxArrayValueBytes)
+                throw new ArgumentException(
+                    $"Value of tag {new Guid(item.TagId)} is {item.ValueBytes.Length} bytes; the limit for arrays and blobs is {_options.MaxArrayValueBytes}.");
+        }
+
         // Persist first. The batch remains on disk until the master confirms application processing.
         await _outbox.EnqueueBatchAsync(deltaItems, ct);
+        KickReplay(ct);
+    }
+
+    /// <summary>
+    /// Raises an event (spec section 8.7). It is stored durably and delivered once, in order with the values,
+    /// as soon as a master that supports <c>events-v1</c> accepts the session.
+    /// </summary>
+    public async Task SendEventAsync(LunaLinkEvent ev, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(ev);
+        if (_registered && _granted.Events)
+            await _outbox.EnqueueBatchAsync([], [ev.ToWire()], ct);
+        else
+            await _outbox.EnqueuePendingEventAsync(ev.ToWire(), ct);
+        KickReplay(ct);
+    }
+
+    private void KickReplay(CancellationToken ct)
+    {
         if (_connection?.IsAlive == true && _registered)
             _ = Task.Run(() => ReplayOutboxAsync(ct), CancellationToken.None);
     }
@@ -298,8 +407,11 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             _logger.LogDebug("LunaLink Client: Starting ordered outbox replay...");
             while (!ct.IsCancellationRequested && _connection?.IsAlive == true && _registered)
             {
-                var batch = (await _outbox.GetPendingSequenceBatchesAsync(1, ct)).FirstOrDefault();
-                if (batch == null) break;
+                var connection = _connection;
+                var window = Math.Max(1, _granted.Window);
+                var batches = await _outbox.GetPendingSequenceBatchesAsync(window, ct);
+                if (batches.Count == 0) break;
+                var first = batches[0];
 
                 try
                 {
@@ -309,7 +421,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     {
                         var latestSequence = await _outbox.GetLatestPendingSequenceAsync(ct);
                         if (latestSequence is long baselineSequence &&
-                            baselineSequence > batch.Sequence &&
+                            baselineSequence > first.Sequence &&
                             await TrySendResyncBaselineAsync(baselineSequence, ct))
                         {
                             var discarded = await _outbox.DeleteThroughSequenceAsync(baselineSequence, ct);
@@ -322,56 +434,92 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                         }
                     }
 
-                    await _outbox.MarkAttemptAsync(batch.Id, ct);
-                    var waiter = new TaskCompletionSource<TagDeltaAckMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    if (!_pendingDeltaAcks.TryAdd(batch.Sequence, waiter)) return;
-                    var (payload, flags) = LunaLinkSerializer.Serialize(new TagDeltaMessage
+                    // Spec section 8.1: send up to the granted window, then collect the acks in order.
+                    var inFlight = new List<(LunaLinkOutboxBatch Batch, TaskCompletionSource<TagDeltaAckMessage> Waiter, long SentAt)>();
+                    try
                     {
-                        Deltas = batch.Deltas,
-                        BatchTimestampMs = batch.CreatedAtMs,
-                        NodeSequence = batch.Sequence
-                    });
-                    var frame = _connection.BuildFrame(
-                        LunaLinkMessageType.TagDelta,
-                        payload,
-                        flags);
-                    await _connection.SendAsync(frame, ct);
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    timeout.CancelAfter(TimeSpan.FromSeconds(_options.AckTimeoutSeconds));
-                    var ack = await waiter.Task.WaitAsync(timeout.Token);
-                    if (!ack.Accepted)
-                    {
-                        var baselineSequence = await _outbox.GetLatestPendingSequenceAsync(ct);
-                        if (ack.ExpectedSequence < batch.Sequence &&
-                            baselineSequence is long resyncSequence &&
-                            resyncSequence >= batch.Sequence &&
-                            await TrySendResyncBaselineAsync(resyncSequence, ct))
+                        foreach (var batch in batches)
                         {
-                            var discarded = await _outbox.DeleteThroughSequenceAsync(resyncSequence, ct);
-                            _logger.LogWarning(
-                                "LunaLink Client: Resync superseded {Count} pending outbox batches through sequence {Sequence}.",
-                                discarded,
-                                resyncSequence);
-                            _lastSuccessfulSync = DateTimeOffset.UtcNow;
-                            continue;
+                            await _outbox.MarkAttemptAsync(batch.Id, ct);
+                            var waiter = new TaskCompletionSource<TagDeltaAckMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+                            if (!_pendingDeltaAcks.TryAdd(batch.Sequence, waiter)) return;
+                            inFlight.Add((batch, waiter, Stopwatch.GetTimestamp()));
+                            await connection.SendAsync(connection.BuildMessageFrame(LunaLinkMessageType.TagDelta, ToWire(batch)), ct);
                         }
 
-                        throw new InvalidOperationException(ack.Error ?? $"Master expected sequence {ack.ExpectedSequence}.");
+                        foreach (var (batch, waiter, sentAt) in inFlight)
+                        {
+                            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            timeout.CancelAfter(TimeSpan.FromSeconds(_options.AckTimeoutSeconds));
+                            var ack = await waiter.Task.WaitAsync(timeout.Token);
+                            LunaLinkTelemetry.AckLatency.Record(Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds);
+                            if (!ack.Accepted)
+                            {
+                                // Go-back-N: later acks of this window are ignored; replay restarts from the outbox.
+                                var baselineSequence = await _outbox.GetLatestPendingSequenceAsync(ct);
+                                if (ack.ExpectedSequence < batch.Sequence &&
+                                    baselineSequence is long resyncSequence &&
+                                    resyncSequence >= batch.Sequence &&
+                                    await TrySendResyncBaselineAsync(resyncSequence, ct))
+                                {
+                                    var discarded = await _outbox.DeleteThroughSequenceAsync(resyncSequence, ct);
+                                    _logger.LogWarning(
+                                        "LunaLink Client: Resync superseded {Count} pending outbox batches through sequence {Sequence}.",
+                                        discarded,
+                                        resyncSequence);
+                                    _lastSuccessfulSync = DateTimeOffset.UtcNow;
+                                    break;
+                                }
+
+                                throw new InvalidOperationException(ack.Error ?? $"Master expected sequence {ack.ExpectedSequence}.");
+                            }
+                            await _outbox.DeleteBatchAsync(batch.Id, ct); // ACK is the only deletion path.
+                            LunaLinkTelemetry.BatchesAcked.Add(1);
+                            _lastSuccessfulSync = DateTimeOffset.UtcNow;
+                        }
                     }
-                    await _outbox.DeleteBatchAsync(batch.Id, ct); // ACK is the only deletion path.
-                    _lastSuccessfulSync = DateTimeOffset.UtcNow;
+                    finally
+                    {
+                        foreach (var (batch, _, _) in inFlight) _pendingDeltaAcks.TryRemove(batch.Sequence, out _);
+                    }
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
-                    _logger.LogWarning(ex, "LunaLink Client: Batch sequence {Sequence} was not acknowledged.", batch.Sequence);
-                    var seconds = Math.Min(_options.MaxRetryDelaySeconds, Math.Pow(2, Math.Min(batch.Attempts, 10)));
+                    _logger.LogWarning(ex, "LunaLink Client: Batch sequence {Sequence} was not acknowledged.", first.Sequence);
+                    var seconds = Math.Min(_options.MaxRetryDelaySeconds, Math.Pow(2, Math.Min(first.Attempts, 10)));
                     await Task.Delay(TimeSpan.FromSeconds(seconds), ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 }
-                finally { _pendingDeltaAcks.TryRemove(batch.Sequence, out _); }
             }
             _logger.LogDebug("LunaLink Client: Ordered outbox replay finished.");
         }
         finally { _replayLock.Release(); }
+    }
+
+    private TagDeltaMessage ToWire(LunaLinkOutboxBatch batch)
+    {
+        var deltas = batch.Deltas;
+        if (!_granted.Arrays && deltas.Any(d => LunaLinkValueEncoder.IsArrayType((LunaLinkDataType)d.DataType)))
+        {
+            // Spec section 5.3: an older master would decode arrays as text.
+            _logger.LogWarning("LunaLink Client: Master does not support arrays-v1; array and blob values of batch {Sequence} are dropped.",
+                batch.Sequence);
+            deltas = deltas.Where(d => !LunaLinkValueEncoder.IsArrayType((LunaLinkDataType)d.DataType)).ToArray();
+        }
+        var events = batch.Events;
+        if (events is { Length: > 0 } && !_granted.Events)
+        {
+            // Events only enter the outbox for an events-v1 master; a later master without it would drop them.
+            _logger.LogError("LunaLink Client: Master does not support events-v1; {Count} events in batch {Sequence} cannot be delivered.",
+                events.Length, batch.Sequence);
+            events = null;
+        }
+        return new TagDeltaMessage
+        {
+            Deltas = deltas,
+            BatchTimestampMs = batch.CreatedAtMs,
+            NodeSequence = batch.Sequence,
+            Events = events
+        };
     }
 
     private async Task<bool> TrySendResyncBaselineAsync(long sequence, CancellationToken ct)
@@ -380,7 +528,9 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         if (connection?.IsAlive != true || !_registered) return false;
 
         var snapshot = await _callback.GetSnapshotAsync(null, ct);
-        if (snapshot.Count == 0)
+        // Spec section 8.7: events cannot be rebuilt from state, so the baseline carries them.
+        var events = _granted.Events ? await _outbox.GetEventsThroughSequenceAsync(sequence, ct) : [];
+        if (snapshot.Count == 0 && events.Length == 0)
         {
             _logger.LogError(
                 "LunaLink Client: Cannot recover sequence gap because the local full-state snapshot is empty.");
@@ -395,27 +545,25 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             Quality = (byte)tag.Quality,
             TimestampMs = tag.Timestamp.ToUnixTimeMilliseconds(),
             DataType = (byte)tag.DataType
-        }).ToArray();
+        }).Where(d => _granted.Arrays || !LunaLinkValueEncoder.IsArrayType((LunaLinkDataType)d.DataType)).ToArray();
 
         var waiter = new TaskCompletionSource<TagDeltaAckMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pendingDeltaAcks[sequence] = waiter;
         try
         {
-            var (payload, flags) = LunaLinkSerializer.Serialize(new TagDeltaMessage
-            {
-                Deltas = deltas,
-                BatchTimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                NodeSequence = sequence,
-                IsResyncBaseline = true
-            });
-
             _logger.LogWarning(
                 "LunaLink Client: Sending full-state resync baseline with {Count} tags at sequence {Sequence}.",
                 deltas.Length,
                 sequence);
-            await connection.SendAsync(
-                connection.BuildFrame(LunaLinkMessageType.TagDelta, payload, flags),
-                ct);
+            LunaLinkTelemetry.ResyncsSent.Add(1);
+            await connection.SendAsync(connection.BuildMessageFrame(LunaLinkMessageType.TagDelta, new TagDeltaMessage
+            {
+                Deltas = deltas,
+                BatchTimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                NodeSequence = sequence,
+                IsResyncBaseline = true,
+                Events = events.Length > 0 ? events : null
+            }), ct);
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(_options.AckTimeoutSeconds));
@@ -437,20 +585,56 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         finally { _pendingDeltaAcks.TryRemove(sequence, out _); }
     }
 
-    private async Task OnFrameReceived(LunaLinkFrame frame, CancellationToken ct)
+    private async Task OnFrameReceived(LunaLinkConnection connection, LunaLinkFrame frame, CancellationToken ct)
     {
+        try
+        {
+            await DispatchAsync(connection, frame, ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "LunaLink Client: Error processing {Type}.", frame.MessageType);
+        }
+    }
+
+    private async Task DispatchAsync(LunaLinkConnection connection, LunaLinkFrame frame, CancellationToken ct)
+    {
+        // Until HelloAck accepted the session, only the handshake answer and errors are meaningful.
+        // In particular no write command is executed before the master is authenticated (TLS) and has accepted us.
+        if (!_registered && frame.MessageType is not (LunaLinkMessageType.HelloAck or LunaLinkMessageType.Error or LunaLinkMessageType.Pong))
+        {
+            _logger.LogWarning("LunaLink Client: Ignored {Type} received before the session was established.", frame.MessageType);
+            return;
+        }
+
         switch (frame.MessageType)
         {
             case LunaLinkMessageType.HelloAck:
+                // HelloAck is never compressed with the portable container.
                 var ack = LunaLinkSerializer.Deserialize<HelloAckMessage>(frame.Payload, frame.Flags);
                 if (ack.Accepted)
                 {
+                    _granted = LunaLinkCapabilities.ParseGranted(ack.Capabilities, _options);
+                    connection.PeerCapabilities = _granted;
+                    connection.ReceiveLz4Block = _granted.Lz4Block;
+                    connection.ReceiveNoCrc = _granted.NoCrc;
+                    _heartbeatIntervalSeconds = ack.HeartbeatIntervalSeconds > 0 ? ack.HeartbeatIntervalSeconds : 5;
                     _registered = true;
-                    _logger.LogInformation("LunaLink Client: Registered as '{NodeId}' with master.", ack.AssignedNodeId);
+                    _logger.LogInformation("LunaLink Client: Registered as '{NodeId}' with master (window {Window}, capabilities: {Caps}).",
+                        ack.AssignedNodeId, _granted.Window, string.Join(" ", ack.Capabilities));
                     if (LunaLinkCapabilities.RequestsRestrictions(_options) &&
                         !ack.Capabilities.Contains(LunaLinkCapabilities.NegotiationV1))
                         _logger.LogWarning(
                             "LunaLink Client: Master does not support capability negotiation; it may send compressed or larger frames than requested.");
+
+                    if (_granted.Events)
+                    {
+                        var moved = await _outbox.MovePendingEventsToOutboxAsync(ct);
+                        if (moved > 0) _logger.LogInformation("LunaLink Client: {Count} queued events moved into the outbox.", moved);
+                    }
+                    else if (await _outbox.GetPendingEventCountAsync(ct) > 0)
+                        _logger.LogWarning("LunaLink Client: Master does not support events-v1; queued events stay on the node.");
+
                     _ = Task.Run(() => ReplayOutboxAsync(ct), CancellationToken.None);
                     if (_options.HistorySyncMode == LunaLinkHistorySyncMode.Parallel)
                         _ = Task.Run(() => SyncHistoryAsync(ct), CancellationToken.None);
@@ -462,14 +646,9 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     {
                         try
                         {
-                            var conn = _connection;
-                            if (conn != null)
-                            {
-                                _logger.LogInformation("LunaLink Client: Requesting initial snapshot...");
-                                var (snapReqPayload, snapReqFlags) = LunaLinkSerializer.Serialize(new SnapshotReqMessage { TagIds = null });
-                                var snapReqFrame = conn.BuildFrame(LunaLinkMessageType.SnapshotReq, snapReqPayload, snapReqFlags);
-                                await conn.SendAsync(snapReqFrame, ct);
-                            }
+                            _logger.LogInformation("LunaLink Client: Requesting initial snapshot...");
+                            await connection.SendAsync(connection.BuildMessageFrame(LunaLinkMessageType.SnapshotReq,
+                                new SnapshotReqMessage { TagIds = null }), ct);
                         }
                         catch (Exception ex)
                         {
@@ -482,18 +661,13 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                     {
                         try
                         {
-                            var conn = _connection;
-                            if (conn != null)
+                            var snapshot = await _callback.GetSnapshotAsync(null, ct);
+                            if (snapshot.Count > 0)
                             {
-                                var snapshot = await _callback.GetSnapshotAsync(null, ct);
-                                if (snapshot.Count > 0)
-                                {
-                                    _logger.LogInformation("LunaLink Client: Subscribing to {Count} local tags on Master...", snapshot.Count);
-                                    var byteIds = snapshot.Select(t => LunaLinkSerializer.GuidToBytes(t.TagId)).ToArray();
-                                    var (subPayload, subFlags) = LunaLinkSerializer.Serialize(new SubscribeMessage { TagIds = byteIds });
-                                    var subFrame = conn.BuildFrame(LunaLinkMessageType.Subscribe, subPayload, subFlags);
-                                    await conn.SendAsync(subFrame, ct);
-                                }
+                                _logger.LogInformation("LunaLink Client: Subscribing to {Count} local tags on Master...", snapshot.Count);
+                                var byteIds = snapshot.Select(t => LunaLinkSerializer.GuidToBytes(t.TagId)).ToArray();
+                                await connection.SendAsync(connection.BuildMessageFrame(LunaLinkMessageType.Subscribe,
+                                    new SubscribeMessage { TagIds = byteIds }), ct);
                             }
                         }
                         catch (Exception ex)
@@ -505,52 +679,114 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                 else
                 {
                     _logger.LogError("LunaLink Client: Master rejected registration: {Reason}", ack.RejectReason);
-                    if (_connection != null)
-                    {
-                        _ = Task.Run(async () => {
-                            await _connection.DisposeAsync();
-                        });
-                    }
+                    if (ack.RejectReason?.StartsWith("leased-by-other-master", StringComparison.Ordinal) == true)
+                        _advanceEndpoint = true;
+                    _ = Task.Run(async () => await connection.DisposeAsync());
                 }
                 break;
 
             case LunaLinkMessageType.TagWriteCmd:
-                var cmd = LunaLinkSerializer.Deserialize<TagWriteCmdMessage>(frame.Payload, frame.Flags);
-                await HandleWriteCommand(cmd, ct);
+                var cmd = connection.Decode<TagWriteCmdMessage>(frame);
+                await HandleWriteCommand(connection, cmd, ct);
                 break;
 
             case LunaLinkMessageType.TagDeltaAck:
-                var deltaAck = LunaLinkSerializer.Deserialize<TagDeltaAckMessage>(frame.Payload, frame.Flags);
+                var deltaAck = connection.Decode<TagDeltaAckMessage>(frame);
                 if (_pendingDeltaAcks.TryGetValue(deltaAck.NodeSequence, out var pendingAck))
                     pendingAck.TrySetResult(deltaAck);
                 break;
 
             case LunaLinkMessageType.HistoryBatchAck:
-                var historyAck = LunaLinkSerializer.Deserialize<HistoryBatchAckMessage>(frame.Payload, frame.Flags);
+                var historyAck = connection.Decode<HistoryBatchAckMessage>(frame);
                 if (_pendingHistoryAcks.TryGetValue(historyAck.BatchId, out var pendingHistoryAck))
                     pendingHistoryAck.TrySetResult(historyAck);
                 break;
 
             case LunaLinkMessageType.SnapshotResp:
-                var snap = LunaLinkSerializer.Deserialize<SnapshotRespMessage>(frame.Payload, frame.Flags);
-                foreach (var tag in snap.Tags)
-                {
-                    var tagId = LunaLinkSerializer.BytesToGuid(tag.TagId);
-                    var value = LunaLinkValueEncoder.Decode(tag.ValueBytes, (LunaLinkDataType)tag.DataType);
-                    await _callback.ProcessDataPointAsync(tagId, tag.TagName, value, (LunaLinkQuality)tag.Quality,
-                        DateTimeOffset.FromUnixTimeMilliseconds(tag.TimestampMs), (LunaLinkDataType)tag.DataType);
-                }
+                var snap = connection.Decode<SnapshotRespMessage>(frame);
+                await ApplyValuesAsync(snap.Tags);
+                break;
+
+            case LunaLinkMessageType.TagDelta:
+                // Spec section 7.3: values of subscribed tags owned by other nodes.
+                if (!_options.AcceptMasterDeltas) break;
+                var masterDelta = connection.Decode<TagDeltaMessage>(frame);
+                await ApplyValuesAsync(masterDelta.Deltas);
+                break;
+
+            case LunaLinkMessageType.BrowseReq:
+                await HandleBrowseAsync(connection, connection.Decode<BrowseReqMessage>(frame), ct);
+                break;
+
+            case LunaLinkMessageType.EventAck:
+                var eventAck = connection.Decode<EventAckMessage>(frame);
+                await _callback.OnEventAcknowledgedAsync(new LunaLinkEventAck(
+                    eventAck.EventId is { Length: 16 } id ? new Guid(id) : Guid.Empty,
+                    eventAck.AckedBy,
+                    DateTimeOffset.FromUnixTimeMilliseconds(eventAck.AckedAtMs),
+                    eventAck.Comment), ct);
+                break;
+
+            case LunaLinkMessageType.Error:
+                var error = connection.Decode<ErrorMessage>(frame);
+                _logger.LogWarning("LunaLink Client: Master reported error {Code} ({Name}): {Message}",
+                    error.Code, Enum.IsDefined(typeof(LunaLinkErrorCode), error.Code) ? ((LunaLinkErrorCode)error.Code).ToString() : "unknown",
+                    error.Message);
                 break;
 
             case LunaLinkMessageType.Pong:
-                var pong = LunaLinkSerializer.Deserialize<PongMessage>(frame.Payload, frame.Flags);
+                var pong = connection.Decode<PongMessage>(frame);
                 var latencyMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - pong.EchoTimestampMs;
                 _logger.LogDebug("LunaLink Client: RTT {Latency}ms", latencyMs);
                 break;
 
             case LunaLinkMessageType.HeartbeatAck:
-                break; // clock sync can be added here
+                break;
         }
+    }
+
+    private async Task ApplyValuesAsync(IEnumerable<TagDeltaItem> items)
+    {
+        foreach (var tag in items)
+        {
+            var tagId = LunaLinkSerializer.BytesToGuid(tag.TagId);
+            var value = LunaLinkValueEncoder.Decode(tag.ValueBytes, (LunaLinkDataType)tag.DataType);
+            await _callback.ProcessDataPointAsync(tagId, tag.TagName, value, (LunaLinkQuality)tag.Quality,
+                DateTimeOffset.FromUnixTimeMilliseconds(tag.TimestampMs), (LunaLinkDataType)tag.DataType);
+        }
+    }
+
+    // Spec section 7.19: answer with one page of the tag inventory.
+    private async Task HandleBrowseAsync(LunaLinkConnection connection, BrowseReqMessage req, CancellationToken ct)
+    {
+        var resp = new BrowseRespMessage { RequestId = req.RequestId };
+        try
+        {
+            var inventory = await _callback.GetInventoryAsync(ct);
+            var tags = inventory.Tags
+                .Where(t => req.PathPrefix == null || (t.Path ?? t.Name).StartsWith(req.PathPrefix, StringComparison.Ordinal))
+                .ToList();
+            var offset = Math.Clamp(req.Offset, 0, tags.Count);
+            var max = req.MaxItems > 0 ? req.MaxItems : 500;
+            var page = new List<LunaLinkTagInventory>();
+            var budget = LunaLinkFrame.MaxPayloadSize - 256;
+            var used = 0;
+            for (var i = offset; i < tags.Count && page.Count < max; i++)
+            {
+                var size = MessagePack.MessagePackSerializer.Serialize(tags[i]).Length;
+                if (used + size > budget && page.Count > 0) break;
+                page.Add(tags[i]);
+                used += size;
+            }
+            resp.Tags = [.. page];
+            resp.NextOffset = offset + page.Count;
+            resp.HasMore = resp.NextOffset < tags.Count;
+        }
+        catch (Exception ex)
+        {
+            resp.Error = ex.Message.Length <= 200 ? ex.Message : ex.Message[..200];
+        }
+        await connection.SendAsync(connection.BuildMessageFrame(LunaLinkMessageType.BrowseResp, resp), ct);
     }
 
     private async Task SyncHistoryAsync(CancellationToken ct)
@@ -568,6 +804,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
             Interlocked.Exchange(ref _historySyncedSamples, Math.Max(0, total - remaining));
             while (!ct.IsCancellationRequested && _registered && _connection?.IsAlive == true)
             {
+                var connection = _connection;
                 var batch = await _callback.GetHistoryBatchAsync(
                     cursor, Math.Clamp(_options.HistoryBatchSize, 100, 10_000), ct);
                 if (batch.Samples.Count == 0) break;
@@ -593,9 +830,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
                 _pendingHistoryAcks[batchId] = waiter;
                 try
                 {
-                    var (payload, flags) = LunaLinkSerializer.Serialize(message);
-                    await _connection.SendAsync(
-                        _connection.BuildFrame(LunaLinkMessageType.HistoryBatch, payload, flags), ct);
+                    await connection.SendAsync(connection.BuildMessageFrame(LunaLinkMessageType.HistoryBatch, message), ct);
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromSeconds(_options.AckTimeoutSeconds * 2));
                     var ack = await waiter.Task.WaitAsync(timeout.Token);
@@ -671,7 +906,7 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         if (string.IsNullOrWhiteSpace(_options.NodeId)) _options.NodeId = persistedId;
     }
 
-    private async Task HandleWriteCommand(TagWriteCmdMessage cmd, CancellationToken ct)
+    private async Task HandleWriteCommand(LunaLinkConnection connection, TagWriteCmdMessage cmd, CancellationToken ct)
     {
         var tagId = cmd.QueryOnly ? Guid.Empty : LunaLinkSerializer.BytesToGuid(cmd.TagId);
         var value = cmd.QueryOnly ? null : LunaLinkValueEncoder.Decode(cmd.ValueBytes, (LunaLinkDataType)cmd.DataType);
@@ -727,23 +962,31 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
         if (!success) error = status.ToString();
 
         // Respond with ACK
-        if (_connection?.IsAlive == true)
+        if (connection.IsAlive)
         {
-            var (payload, flags) = LunaLinkSerializer.Serialize(new TagWriteAckMessage
+            await connection.SendAsync(connection.BuildMessageFrame(LunaLinkMessageType.TagWriteAck, new TagWriteAckMessage
             {
                 SeqRef = cmd.SeqRef,
                 CommandId = cmd.CommandId,
                 Status = status,
                 Success = success,
                 ErrorMessage = error
-            });
-            var frame = _connection.BuildFrame(LunaLinkMessageType.TagWriteAck, payload, flags);
-            await _connection.SendAsync(frame, ct);
+            }), ct);
         }
     }
 
     private bool ValidateServerCertificate(object sender, X509Certificate? cert, X509Chain? chain, SslPolicyErrors errors)
     {
+        if (!string.IsNullOrWhiteSpace(_options.PinnedServerCertificateSha256))
+        {
+            if (cert == null) return false;
+            var pin = _options.PinnedServerCertificateSha256!.Replace(":", "").Replace(" ", "");
+            var actual = Convert.ToHexString(SHA256.HashData(cert.GetRawCertData()));
+            if (!string.Equals(pin, actual, StringComparison.OrdinalIgnoreCase)) return false;
+            // A pinned certificate is trusted even if it is self-signed, but the name must still match.
+            if (!_options.ValidateServerCertificate) return true;
+            return (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == SslPolicyErrors.None;
+        }
         if (!_options.ValidateServerCertificate) return true;
         return errors == SslPolicyErrors.None;
     }

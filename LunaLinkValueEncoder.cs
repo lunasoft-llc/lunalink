@@ -2,6 +2,7 @@ using System;
 using System.Text.Json;
 using System.Buffers.Binary;
 using System.Text;
+using MessagePack;
 
 namespace LunaLink;
 
@@ -46,8 +47,30 @@ public static class LunaLinkValueEncoder
             LunaLinkDataType.Float64 => EncodeDouble(Convert.ToDouble(value)),
             LunaLinkDataType.String or LunaLinkDataType.Enum or LunaLinkDataType.Json
                 => Encoding.UTF8.GetBytes(value!.ToString() ?? ""),
+            LunaLinkDataType.Int64Array => MessagePackSerializer.Serialize(ToArray<long>(value!, Convert.ToInt64)),
+            LunaLinkDataType.Float64Array => MessagePackSerializer.Serialize(ToArray<double>(value!, Convert.ToDouble)),
+            LunaLinkDataType.StringArray => MessagePackSerializer.Serialize(ToArray<string>(value!, v => v?.ToString() ?? "")),
+            LunaLinkDataType.Blob => value is byte[] b ? b : value is ReadOnlyMemory<byte> m ? m.ToArray() : Convert.FromBase64String(value!.ToString() ?? ""),
             _ => Encoding.UTF8.GetBytes(value!.ToString() ?? "")
         };
+    }
+
+    /// <summary>True for the array and blob types that need <c>arrays-v1</c>.</summary>
+    public static bool IsArrayType(LunaLinkDataType type) => type is >= LunaLinkDataType.Int64Array and <= LunaLinkDataType.Blob;
+
+    private static T[] ToArray<T>(object value, Func<object, T> convert)
+    {
+        if (value is T[] typed) return typed;
+        if (value is JsonElement { ValueKind: JsonValueKind.Array } je)
+            return je.EnumerateArray().Select(e => convert(e.ValueKind switch
+            {
+                JsonValueKind.Number when typeof(T) == typeof(long) => e.GetInt64(),
+                JsonValueKind.Number => e.GetDouble(),
+                _ => (object)e.ToString()
+            })).ToArray();
+        if (value is System.Collections.IEnumerable seq and not string)
+            return seq.Cast<object>().Select(convert).ToArray();
+        throw new ArgumentException($"Value of type {value.GetType().Name} is not an array.");
     }
 
     public static object? Decode(byte[] bytes, LunaLinkDataType dataType)
@@ -65,6 +88,10 @@ public static class LunaLinkValueEncoder
             LunaLinkDataType.Float64 => ReadDouble(bytes),
             LunaLinkDataType.String or LunaLinkDataType.Enum or LunaLinkDataType.Json
                 => Encoding.UTF8.GetString(bytes),
+            LunaLinkDataType.Int64Array => MessagePackSerializer.Deserialize<long[]>(bytes),
+            LunaLinkDataType.Float64Array => MessagePackSerializer.Deserialize<double[]>(bytes),
+            LunaLinkDataType.StringArray => MessagePackSerializer.Deserialize<string[]>(bytes),
+            LunaLinkDataType.Blob => bytes,
             _ => Encoding.UTF8.GetString(bytes)
         };
     }

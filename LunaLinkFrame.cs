@@ -14,6 +14,8 @@ public readonly struct LunaLinkFrame
 {
     public const uint Magic = 0x4C4C4E4B; // "LLNK"
     public const byte ProtocolVersion = 1;
+    /// <summary>Frame versions this implementation accepts (spec section 13).</summary>
+    public static readonly byte[] SupportedVersions = [1];
     public const int HeaderSize = 15;
     public const int MaxPayloadSize = 4 * 1024 * 1024; // 4 MB
 
@@ -26,11 +28,15 @@ public readonly struct LunaLinkFrame
 
     public bool IsCompressed => (Flags & LunaLinkFlags.Compressed) != 0;
     public bool RequiresAck => (Flags & LunaLinkFlags.RequiresAck) != 0;
-    public bool IsFragment => (Flags & LunaLinkFlags.IsFragment) != 0;
+    [Obsolete("IsFragment was never used and is removed in protocol revision 2.0. The bit is reserved.")]
+    public bool IsFragment => (Flags & (LunaLinkFlags)0x04) != 0;
 
     // --- Write ---
 
-    public void WriteTo(Span<byte> buffer)
+    public void WriteTo(Span<byte> buffer) => WriteTo(buffer, writeCrc: true);
+
+    /// <summary>Writes the frame; with <paramref name="writeCrc"/> false the CRC field is 0 (<c>no-crc</c>, spec section 3.3).</summary>
+    public void WriteTo(Span<byte> buffer, bool writeCrc)
     {
         if (buffer.Length < TotalSize)
             throw new ArgumentException($"Buffer too small. Expected {TotalSize}, got {buffer.Length}");
@@ -44,7 +50,7 @@ public readonly struct LunaLinkFrame
 
         Payload.CopyTo(buffer[15..]);
 
-        ushort crc = ComputeCrc16(buffer[..(15 + Payload.Length)]);
+        ushort crc = writeCrc ? ComputeCrc16(buffer[..(15 + Payload.Length)]) : (ushort)0;
         BinaryPrimitives.WriteUInt16BigEndian(buffer[(15 + Payload.Length)..], crc);
     }
 
@@ -118,6 +124,7 @@ public enum LunaLinkFlags : byte
     None = 0,
     Compressed = 1 << 0,
     RequiresAck = 1 << 1,
+    [Obsolete("IsFragment was never used and is removed in protocol revision 2.0. The bit is reserved.")]
     IsFragment = 1 << 2
 }
 
@@ -139,5 +146,9 @@ public enum LunaLinkMessageType : byte
     Ack = 0x0E,
     TagDeltaAck = 0x0F,
     HistoryBatch = 0x10,
-    HistoryBatchAck = 0x11
+    HistoryBatchAck = 0x11,
+    Goodbye = 0x12,
+    BrowseReq = 0x13,
+    BrowseResp = 0x14,
+    EventAck = 0x15
 }

@@ -90,34 +90,34 @@ public sealed class ReliableDeliveryTests : IDisposable
     [Fact]
     public async Task MasterInbox_DetectsDuplicateAndGapPersistently()
     {
-        var inbox = new LunaLinkInbox(NullLogger.Instance);
+        var inbox = new LunaLinkSqliteInboxStore();
         await inbox.InitializeAsync(CancellationToken.None);
-        (await inbox.CheckAsync("node-a", 1, CancellationToken.None)).Decision.Should().Be(InboxDecision.Accept);
+        (await LunaLinkInboxRules.CheckAsync(inbox, "node-a", 1, CancellationToken.None)).Decision.Should().Be(InboxDecision.Accept);
         await inbox.CommitAsync("node-a", 1, CancellationToken.None);
-        (await inbox.CheckAsync("node-a", 1, CancellationToken.None)).Decision.Should().Be(InboxDecision.Duplicate);
-        var gap = await inbox.CheckAsync("node-a", 3, CancellationToken.None);
+        (await LunaLinkInboxRules.CheckAsync(inbox, "node-a", 1, CancellationToken.None)).Decision.Should().Be(InboxDecision.Duplicate);
+        var gap = await LunaLinkInboxRules.CheckAsync(inbox, "node-a", 3, CancellationToken.None);
         gap.Decision.Should().Be(InboxDecision.Gap);
         gap.ExpectedSequence.Should().Be(2);
         await inbox.DisposeAsync();
 
-        var reopened = new LunaLinkInbox(NullLogger.Instance);
+        var reopened = new LunaLinkSqliteInboxStore();
         await reopened.InitializeAsync(CancellationToken.None);
-        (await reopened.CheckAsync("node-a", 2, CancellationToken.None)).Decision.Should().Be(InboxDecision.Accept);
+        (await LunaLinkInboxRules.CheckAsync(reopened, "node-a", 2, CancellationToken.None)).Decision.Should().Be(InboxDecision.Accept);
         await reopened.DisposeAsync();
     }
 
     [Fact]
     public async Task MasterInbox_ResyncBaselineAdvancesPastUnavailableGap()
     {
-        var inbox = new LunaLinkInbox(NullLogger.Instance);
+        var inbox = new LunaLinkSqliteInboxStore();
         await inbox.InitializeAsync(CancellationToken.None);
         await inbox.CommitAsync("node-a", 10, CancellationToken.None);
 
-        (await inbox.CheckAsync("node-a", 50, CancellationToken.None)).Decision
+        (await LunaLinkInboxRules.CheckAsync(inbox, "node-a", 50, CancellationToken.None)).Decision
             .Should().Be(InboxDecision.Gap);
 
         await inbox.CommitAsync("node-a", 50, CancellationToken.None);
-        var next = await inbox.CheckAsync("node-a", 51, CancellationToken.None);
+        var next = await LunaLinkInboxRules.CheckAsync(inbox, "node-a", 51, CancellationToken.None);
         next.Decision.Should().Be(InboxDecision.Accept);
         next.ExpectedSequence.Should().Be(51);
         await inbox.DisposeAsync();
