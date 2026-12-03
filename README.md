@@ -4,6 +4,8 @@
 
 [![NuGet](https://img.shields.io/nuget/v/LunaLink?style=flat-square&logo=nuget&label=nuget)](https://www.nuget.org/packages/LunaLink/)
 [![Downloads](https://img.shields.io/nuget/dt/LunaLink?style=flat-square&label=downloads)](https://www.nuget.org/packages/LunaLink/)
+[![LunaLink.Bridge.Mqtt](https://img.shields.io/nuget/vpre/LunaLink.Bridge.Mqtt?style=flat-square&logo=nuget&label=Bridge.Mqtt)](https://www.nuget.org/packages/LunaLink.Bridge.Mqtt/)
+[![LunaLink.OpcUa](https://img.shields.io/nuget/vpre/LunaLink.OpcUa?style=flat-square&logo=nuget&label=OpcUa)](https://www.nuget.org/packages/LunaLink.OpcUa/)
 [![.NET 10](https://img.shields.io/badge/.NET-10-15171a?style=flat-square)](https://dotnet.microsoft.com/)
 [![Examples](https://img.shields.io/badge/examples-GitHub-0d7a64?style=flat-square&logo=github)](https://github.com/lunasoft-llc/lunalink-examples)
 
