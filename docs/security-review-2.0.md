@@ -32,8 +32,8 @@ Each fix has a regression test in `tests/LunaLink.Tests/SecurityReviewTests.cs`.
 | L4 | Low | A node could make a browse accumulate without bound. | **Fixed.** At most 200 000 tags and 10 000 pages. |
 | L5 | Low | Node state updates from a replaced connection could overwrite a newer registration. | **Fixed.** Updates use compare-and-swap. |
 | L6 | Low | `unknown-node` and `invalid-credentials` can be told apart; node-supplied text is logged unescaped; history errors return the application's exception text. | **Open.** Documented trade-offs, planned for a minor release. |
-| L7 | Low | Nodes executed frames received before `HelloAck`; the C node treated `ExpiresAtMs = 0` as "never expires". | **Fixed** in the .NET node (frames before `HelloAck` are ignored). The C node changes ship with lunalink-esp32 0.2.0. |
-| L8 | Low | The host (OpenSSL) TLS handshake of the C node had no overall deadline. | Fixed in lunalink-esp32 0.2.0. |
+| L7 | Low | Nodes executed frames received before `HelloAck`; the C node treated `ExpiresAtMs = 0` as "never expires". | **Fixed.** The .NET node and the C node (lunalink-esp32 0.2.0) ignore every frame except `HelloAck`, `Error` and `Pong` until the session is established. The C node refuses a write without expiry or without `CommandId` with `Failed`. |
+| L8 | Low | The host (OpenSSL) TLS handshake of the C node had no overall deadline. | **Fixed** in lunalink-esp32 0.2.0: one total deadline (15 s by default). The ESP-IDF transport already had one. |
 
 ## Checked and found sound
 

@@ -48,6 +48,9 @@ The exit code is 0 when every check passed or was skipped and 1 when any check f
 | LunaLink .NET 2.0.0 node | node | 8 passed |
 | lunalink-python node | node | 8 passed |
 | lunalink-go gateway | node | 7 passed, 1 skipped (no `browse-v1`) |
-| lunalink-esp32 0.2.0 (host build) | node | see the CI of that repository |
+| lunalink-esp32 0.2.0 C node (host build), 2.0 features on | node | 8 passed |
+| lunalink-esp32 0.2.0 C node (host build), no optional features | node | 7 passed, 1 skipped (no `browse-v1`) |
+
+The C node runs this suite in the CI of the lunalink-esp32 repository.
 
 Write idempotency and expiry are covered by the reference test suite and the ESP32 interop harness; they are not yet part of this tool.

@@ -899,6 +899,8 @@ This costs one flash write every K batches and never reuses a sequence number. V
 - Without `SnapshotReq`, master → node frames are small (acks and write commands), typically under 512 bytes.
 - `TagDeltaItem` with a 4-byte value and no name encodes to about 40 bytes. A 1 KB payload carries about 25 values.
 - Keep batches small and send them stop-and-wait, as in section 8.1.
+- **TLS cost.** On ESP32 with ESP-IDF 5.4 (mbedTLS), TLS 1.3 with server verification and a client certificate added about 126 KiB to the application image (115 KB code, 13 KB read-only data) and about 1 KB of static RAM (lunalink-esp32 0.2.0 demo, measured with `idf.py size`). Heap use during the handshake and the session is separate and dominated by the mbedTLS record buffers (two buffers of 16 KiB with the default configuration, which can be reduced). A node without TLS saves this flash and RAM, but then must not use `no-crc`, and its tokens and values travel in clear text.
+- For comparison, on the same node `lz4-block` decompression costs about 1.7 KB of code, and a flash-backed outbox (LittleFS and a segmented log) about 62 KiB of flash and 1.4 KB of static RAM.
 
 ## 15. Known gaps (informative)
 
