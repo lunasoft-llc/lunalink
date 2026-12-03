@@ -45,6 +45,7 @@ LunaLink 2.0 implements protocol revision 2.0. The frame format is unchanged and
 - **Batch callback and exactly-once processing.** `ProcessBatchAsync(nodeId, nodeSequence, points, ct)` replaces the per-value callback, and a transactional inbox store can commit values and sequence in one database transaction.
 - **Master failover.** Nodes take a list of masters; masters share an inbox and hold a lease per node.
 - **Observability.** A `LunaLink` meter and activity source, and health checks for master and node.
+- **Bridges (preview).** [`LunaLink.Bridge.Mqtt`](https://github.com/lunasoft-llc/lunalink/tree/main/extensions/LunaLink.Bridge.Mqtt) mirrors master data to MQTT as JSON or Sparkplug B, and [`LunaLink.OpcUa`](https://github.com/lunasoft-llc/lunalink/tree/main/extensions/LunaLink.OpcUa) exposes nodes and tags as an OPC UA server. Both ship as `2.0.0-preview.1`.
 - **Breaking:** `IsChaosMode` is removed, `LunaLinkInbox` is replaced by `LunaLinkSqliteInboxStore`, and `ProcessDataPointAsync` on the master callback is obsolete (it still works through the default `ProcessBatchAsync`).
 
 ## What's new in 1.2

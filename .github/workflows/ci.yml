@@ -23,6 +23,10 @@ jobs:
         run: dotnet build LunaLink.csproj -c Release
       - name: Test
         run: dotnet test tests/LunaLink.Tests/LunaLink.Tests.csproj -c Release
+      - name: Test extensions
+        run: |
+          dotnet test extensions/LunaLink.Bridge.Mqtt.Tests/LunaLink.Bridge.Mqtt.Tests.csproj -c Release
+          dotnet test extensions/LunaLink.OpcUa.Tests/LunaLink.OpcUa.Tests.csproj -c Release
       - name: Conformance self-test (reference master and node)
         run: dotnet run --project tools/LunaLink.Conformance -c Release -- self-test --report conformance-report.json
       - name: Fuzz corpus regression

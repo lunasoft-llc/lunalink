@@ -20,12 +20,21 @@ jobs:
           dotnet-version: '10.0.x'
       - name: Restore
         run: dotnet restore LunaLink.csproj --source https://api.nuget.org/v3/index.json
-      - name: Restore tests
-        run: dotnet restore tests/LunaLink.Tests/LunaLink.Tests.csproj --source https://api.nuget.org/v3/index.json
+      - name: Restore tests and extensions
+        run: |
+          dotnet restore tests/LunaLink.Tests/LunaLink.Tests.csproj --source https://api.nuget.org/v3/index.json
+          dotnet restore extensions/LunaLink.Bridge.Mqtt.Tests/LunaLink.Bridge.Mqtt.Tests.csproj --source https://api.nuget.org/v3/index.json
+          dotnet restore extensions/LunaLink.OpcUa.Tests/LunaLink.OpcUa.Tests.csproj --source https://api.nuget.org/v3/index.json
       - name: Test
-        run: dotnet test tests/LunaLink.Tests/LunaLink.Tests.csproj --no-restore
+        run: |
+          dotnet test tests/LunaLink.Tests/LunaLink.Tests.csproj --no-restore
+          dotnet test extensions/LunaLink.Bridge.Mqtt.Tests/LunaLink.Bridge.Mqtt.Tests.csproj --no-restore
+          dotnet test extensions/LunaLink.OpcUa.Tests/LunaLink.OpcUa.Tests.csproj --no-restore
       - name: Pack
-        run: dotnet pack LunaLink.csproj -c Release --no-restore -o artifacts
+        run: |
+          dotnet pack LunaLink.csproj -c Release --no-restore -o artifacts
+          dotnet pack extensions/LunaLink.Bridge.Mqtt/LunaLink.Bridge.Mqtt.csproj -c Release --no-restore -o artifacts
+          dotnet pack extensions/LunaLink.OpcUa/LunaLink.OpcUa.csproj -c Release --no-restore -o artifacts
       - uses: actions/upload-artifact@v4
         with:
           name: nuget-package
@@ -41,6 +50,8 @@ jobs:
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
           $packages = @(Get-ChildItem -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'artifacts') -Filter '*.nupkg' -File)
-          if ($packages.Count -ne 1) { throw "Expected one NuGet package, found $($packages.Count)." }
-          dotnet nuget push $packages[0].FullName --api-key "$env:NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
-          if ($LASTEXITCODE -ne 0) { throw "NuGet push failed (exit $LASTEXITCODE)." }
+          if ($packages.Count -ne 3) { throw "Expected three NuGet packages, found $($packages.Count)." }
+          foreach ($package in $packages) {
+            dotnet nuget push $package.FullName --api-key "$env:NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+            if ($LASTEXITCODE -ne 0) { throw "NuGet push failed for $($package.Name) (exit $LASTEXITCODE)." }
+          }
