@@ -5,7 +5,7 @@ using Microsoft.Extensions.Options;
 
 namespace LunaLink;
 
-public sealed record LunaLinkOutboxBatch(long Id, long Sequence, long CreatedAtMs, TagDeltaItem[] Deltas, int Attempts);
+public sealed record LunaLinkOutboxBatch(long Id, long Sequence, long CreatedAtMs, TagDeltaItem[] Deltas, int Attempts, EventItem[]? Events = null);
 public sealed record LunaLinkOutboxStats(long PendingBatches, long PendingTagValues, long PendingBytes, double OldestAgeSeconds);
 
 /// <summary>Durable, ordered node outbox. Records are deleted only after application-level master ACK.</summary>
@@ -16,6 +16,9 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
     private readonly ILogger<LunaLinkOutbox> _logger;
     private readonly SemaphoreSlim _lock = new(1, 1);
     private SqliteConnection? _db;
+
+    /// <summary>Test-only fault injection (for example a full disk).</summary>
+    internal ILunaLinkFaultInjector? FaultInjector { get; set; }
 
     public LunaLinkOutbox(IOptions<LunaLinkOptions> options, ILogger<LunaLinkOutbox> logger)
     {
@@ -62,6 +65,11 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
                 attempts INTEGER NOT NULL DEFAULT 0,
                 item_count INTEGER NOT NULL DEFAULT 1
             );
+            CREATE TABLE IF NOT EXISTS pending_event (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                payload BLOB NOT NULL,
+                created_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS quarantine (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 sequence INTEGER,
@@ -75,6 +83,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
         await EnsureColumnAsync("sequence", "INTEGER", ct);
         await EnsureColumnAsync("attempts", "INTEGER NOT NULL DEFAULT 0", ct);
         await EnsureColumnAsync("item_count", "INTEGER NOT NULL DEFAULT 1", ct);
+        await EnsureColumnAsync("events", "BLOB", ct);
         await using var migrate = _db.CreateCommand();
         migrate.CommandText = """
             UPDATE outbox SET sequence=id WHERE sequence IS NULL;
@@ -120,13 +129,19 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
         }
     }
 
-    public async Task<long> EnqueueBatchAsync(TagDeltaItem[] deltas, CancellationToken ct = default)
+    public Task<long> EnqueueBatchAsync(TagDeltaItem[] deltas, CancellationToken ct = default) =>
+        EnqueueBatchAsync(deltas, null, ct);
+
+    /// <summary>Persists a batch of values and, optionally, events (spec section 8.7) under the next NodeSequence.</summary>
+    public async Task<long> EnqueueBatchAsync(TagDeltaItem[] deltas, EventItem[]? events, CancellationToken ct = default)
     {
         if (_db == null) throw new InvalidOperationException("Outbox is not initialized.");
         var payload = MessagePackSerializer.Serialize(deltas);
+        var eventPayload = events is { Length: > 0 } ? MessagePackSerializer.Serialize(events) : null;
         await _lock.WaitAsync(ct);
         try
         {
+            FaultInjector?.BeforeOutboxWrite();
             await ApplyRetentionAsync(ct);
             var size = await GetDatabaseSizeAsync(ct);
             if (size + payload.Length > _options.OutboxMaxBytes)
@@ -143,9 +158,10 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
             await using (var insert = _db.CreateCommand())
             {
                 insert.Transaction = (SqliteTransaction)tx;
-                insert.CommandText = "INSERT INTO outbox(sequence,payload,created_at,item_count) VALUES(@s,@p,@t,@c)";
+                insert.CommandText = "INSERT INTO outbox(sequence,payload,created_at,item_count,events) VALUES(@s,@p,@t,@c,@e)";
                 insert.Parameters.AddWithValue("@s", sequence);
                 insert.Parameters.AddWithValue("@p", payload);
+                insert.Parameters.AddWithValue("@e", (object?)eventPayload ?? DBNull.Value);
                 insert.Parameters.AddWithValue("@t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 insert.Parameters.AddWithValue("@c", deltas.LongLength);
                 await insert.ExecuteNonQueryAsync(ct);
@@ -174,12 +190,13 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
         {
             var result = new List<LunaLinkOutboxBatch>();
             await using var cmd = _db.CreateCommand();
-            cmd.CommandText = "SELECT id,sequence,created_at,payload,attempts FROM outbox ORDER BY sequence LIMIT @limit";
+            cmd.CommandText = "SELECT id,sequence,created_at,payload,attempts,events FROM outbox ORDER BY sequence LIMIT @limit";
             cmd.Parameters.AddWithValue("@limit", limit);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
                 result.Add(new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2),
-                    MessagePackSerializer.Deserialize<TagDeltaItem[]>((byte[])reader[3]), reader.GetInt32(4)));
+                    MessagePackSerializer.Deserialize<TagDeltaItem[]>((byte[])reader[3]), reader.GetInt32(4),
+                    reader.IsDBNull(5) ? null : MessagePackSerializer.Deserialize<EventItem[]>((byte[])reader[5])));
             return result;
         }
         finally { _lock.Release(); }
@@ -232,6 +249,102 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
             cmd.CommandText = sql;
             cmd.Parameters.AddWithValue("@id", id);
             await cmd.ExecuteNonQueryAsync(ct);
+        }
+        finally { _lock.Release(); }
+    }
+
+    /// <summary>Events of every batch up to and including <paramref name="sequence"/> (a resync baseline must carry them).</summary>
+    public async Task<EventItem[]> GetEventsThroughSequenceAsync(long sequence, CancellationToken ct = default)
+    {
+        if (_db == null) return [];
+        await _lock.WaitAsync(ct);
+        try
+        {
+            var result = new List<EventItem>();
+            await using var cmd = _db.CreateCommand();
+            cmd.CommandText = "SELECT events FROM outbox WHERE sequence <= @s AND events IS NOT NULL ORDER BY sequence";
+            cmd.Parameters.AddWithValue("@s", sequence);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                result.AddRange(MessagePackSerializer.Deserialize<EventItem[]>((byte[])reader[0]));
+            return [.. result];
+        }
+        finally { _lock.Release(); }
+    }
+
+    /// <summary>Keeps an event durable until a master with <c>events-v1</c> accepts the session (spec section 8.7).</summary>
+    public async Task EnqueuePendingEventAsync(EventItem item, CancellationToken ct = default)
+    {
+        if (_db == null) throw new InvalidOperationException("Outbox is not initialized.");
+        await _lock.WaitAsync(ct);
+        try
+        {
+            FaultInjector?.BeforeOutboxWrite();
+            await using var cmd = _db.CreateCommand();
+            cmd.CommandText = "INSERT INTO pending_event(payload, created_at) VALUES(@p, @t)";
+            cmd.Parameters.AddWithValue("@p", MessagePackSerializer.Serialize(item));
+            cmd.Parameters.AddWithValue("@t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        finally { _lock.Release(); }
+    }
+
+    /// <summary>Number of events waiting for a master with <c>events-v1</c>.</summary>
+    public async Task<long> GetPendingEventCountAsync(CancellationToken ct = default)
+    {
+        if (_db == null) return 0;
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await using var cmd = _db.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM pending_event";
+            return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
+        }
+        finally { _lock.Release(); }
+    }
+
+    /// <summary>Moves waiting events into one outbox batch, atomically. Returns the number moved.</summary>
+    public async Task<int> MovePendingEventsToOutboxAsync(CancellationToken ct = default)
+    {
+        if (_db == null) return 0;
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await using var tx = (SqliteTransaction)await _db.BeginTransactionAsync(ct);
+            var events = new List<EventItem>();
+            await using (var read = _db.CreateCommand())
+            {
+                read.Transaction = tx;
+                read.CommandText = "SELECT payload FROM pending_event ORDER BY id";
+                await using var reader = await read.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                    events.Add(MessagePackSerializer.Deserialize<EventItem>((byte[])reader[0]));
+            }
+            if (events.Count == 0) return 0;
+            long sequence;
+            await using (var get = _db.CreateCommand())
+            {
+                get.Transaction = tx;
+                get.CommandText = "SELECT value FROM metadata WHERE key='next_sequence'";
+                sequence = Convert.ToInt64(await get.ExecuteScalarAsync(ct));
+            }
+            await using (var insert = _db.CreateCommand())
+            {
+                insert.Transaction = tx;
+                insert.CommandText = """
+                    INSERT INTO outbox(sequence,payload,created_at,item_count,events) VALUES(@s,@p,@t,0,@e);
+                    UPDATE metadata SET value=@n WHERE key='next_sequence';
+                    DELETE FROM pending_event;
+                    """;
+                insert.Parameters.AddWithValue("@s", sequence);
+                insert.Parameters.AddWithValue("@p", MessagePackSerializer.Serialize(Array.Empty<TagDeltaItem>()));
+                insert.Parameters.AddWithValue("@t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                insert.Parameters.AddWithValue("@e", MessagePackSerializer.Serialize(events.ToArray()));
+                insert.Parameters.AddWithValue("@n", checked(sequence + 1));
+                await insert.ExecuteNonQueryAsync(ct);
+            }
+            await tx.CommitAsync(ct);
+            return events.Count;
         }
         finally { _lock.Release(); }
     }

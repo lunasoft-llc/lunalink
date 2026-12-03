@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | Protocol version | 1 |
-| Document revision | 1.1 (2026-12-01): capability negotiation |
-| Reference implementation | `LunaLink` .NET library 1.1.0 and later (capability negotiation requires 1.1.0) |
+| Document revision | 2.0 (2026-12-03): per-node credentials, liveness, `Goodbye`, `Error`, windowed delivery, portable compression, browse, events, arrays, failover. See the [changelog](CHANGELOG.md). |
+| Reference implementation | `LunaLink` .NET library 2.0.0 (capability negotiation requires 1.1.0, every 2.0 feature requires 2.0.0) |
 | Status | Describes the protocol as implemented. Sections marked *informative* are guidance, everything else is normative. |
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be interpreted as described in RFC 2119.
@@ -25,7 +25,9 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be interpreted a
 12. [Limits and timeouts](#12-limits-and-timeouts)
 13. [Error handling](#13-error-handling)
 14. [Embedded implementations](#14-embedded-implementations-informative)
-15. [Known gaps and proposals for version 2](#15-known-gaps-and-proposals-for-version-2-informative)
+15. [Known gaps](#15-known-gaps-informative)
+16. [Capability token registry](#16-capability-token-registry)
+17. [Versioning and deprecation policy](#17-versioning-and-deprecation-policy)
 - [Appendix A: Test vectors](#appendix-a-test-vectors)
 
 ---
@@ -82,7 +84,7 @@ Every message is carried in one frame:
 | Offset | Size | Field | Description |
 |---:|---:|---|---|
 | 0 | 4 | Magic | `0x4C4C4E4B`. A frame with any other value is invalid. |
-| 4 | 1 | Version | Protocol version. Senders MUST set `1`. |
+| 4 | 1 | Version | Protocol version. Senders MUST set `1`. Receivers MUST check it (section 13). |
 | 5 | 1 | MessageType | See [7. Messages](#7-messages). |
 | 6 | 1 | Flags | Bit field, see below. |
 | 7 | 4 | Sequence | Transport sequence number, uint32. |
@@ -98,8 +100,9 @@ Total frame size is `17 + PayloadLen` bytes.
 |---:|---|---|---|
 | 0 | `0x01` | Compressed | Payload is LZ4-compressed (section 4.2). |
 | 1 | `0x02` | RequiresAck | Receiver MUST answer with an `Ack` frame (section 7.14). |
-| 2 | `0x04` | IsFragment | Reserved. Senders MUST NOT set this bit. |
-| 3–7 | | | Reserved. Senders MUST set to 0. |
+| 2–7 | | | Reserved. Senders MUST set to 0. Receivers MUST ignore them. |
+
+Bit 2 was called `IsFragment` in revision 1.x and was never used. It is removed: large data is split at the message level (snapshots, history batches, browse responses), never at the frame level.
 
 ### 3.2 Transport sequence number
 
@@ -121,6 +124,8 @@ uint16_t lunalink_crc16(const uint8_t *data, size_t len) {
     return crc;
 }
 ```
+
+**`no-crc`.** On a TLS connection the record layer already authenticates every byte, so the CRC adds nothing. When both sides negotiated `no-crc` (section 6.4), each side MAY write `0x0000` in the CRC field of every frame after `HelloAck`, and the receiver MUST NOT validate it. The field stays in the frame, so the layout never changes. A master MUST NOT accept `no-crc` on a connection without TLS. `Hello` and `HelloAck` always carry a valid CRC, because negotiation is not finished when they are sent.
 
 ## 4. Payload encoding
 
@@ -161,6 +166,22 @@ Sender rules (reference implementation):
 - A master MUST NOT send compressed frames to a node that negotiated `no-compression` (section 6.4).
 - A receiver that did not negotiate `no-compression` MUST be able to decompress any payload with the `Compressed` flag.
 
+#### 4.2.1 Portable container (`lz4-block`)
+
+The container above is specific to one .NET library. When both sides negotiated `lz4-block` (section 6.4), every compressed payload after `HelloAck`, in **both directions**, uses this container instead:
+
+```
++------------------------------------+------------------------------+
+| Uncompressed length (ULEB128)      | Raw LZ4 block                |
++------------------------------------+------------------------------+
+```
+
+- **Uncompressed length** is an unsigned LEB128 varint (7 bits per byte, least significant group first, high bit set on every byte except the last). It MUST be between 1 and 4 194 304.
+- **Raw LZ4 block** is a standard LZ4 block as produced by `LZ4_compress_default` and read by `LZ4_decompress_safe` of the reference LZ4 library, with no frame header.
+- A receiver MUST treat a payload whose block does not decompress to exactly the announced length as undecodable (section 13).
+
+`Hello` and `HelloAck` are never compressed, because negotiation is not finished when they are sent. Senders apply the same 256 byte threshold and "strictly smaller" rule as above.
+
 ## 5. Common data types
 
 ### 5.1 Timestamps
@@ -193,7 +214,13 @@ Implementations that use RFC 4122 byte order MUST swap bytes 0–3, 4–5 and 6�
 | 8 | Enum | UTF-8 bytes of the enum's text value |
 | 9 | Json | UTF-8 bytes of a JSON document |
 
+| 10 | Int64Array | MessagePack array of integers (needs `arrays-v1`) |
+| 11 | Float64Array | MessagePack array of `float64` (needs `arrays-v1`) |
+| 12 | StringArray | MessagePack array of `str` (needs `arrays-v1`) |
+| 13 | Blob | Raw bytes (needs `arrays-v1`) |
+
 - An **empty** `ValueBytes` (length 0) means the value is null, regardless of DataType.
+- Types 10 to 13 need `arrays-v1` (section 6.4). A node MUST NOT send them to a master that did not return `arrays-v1`: the master would decode them as text. The reference node drops such values from a batch with a warning when the master lacks `arrays-v1`. An encoded array or blob value MUST NOT exceed 1 MiB (`MaxArrayValueBytes`) and MUST fit the peer's payload limit. There are no user-defined structures: use `Json` for those.
 - A receiver that sees an unknown DataType value SHOULD decode `ValueBytes` as UTF-8 text.
 
 ### 5.4 Quality
@@ -217,6 +244,21 @@ A single tag value. Used in `TagDelta`, `SnapshotResp` and `HistoryBatch`.
 | 3 | TimestampMs | int64 | 0 | Source timestamp of the value |
 | 4 | DataType | uint8 | 0 | Section 5.3 |
 | 5 | TagName | str / nil | nil | Optional human-readable tag name |
+
+### 5.6 EventItem
+
+A discrete event (alarm raised, door opened, batch finished). Carried in `TagDelta` key 4, so events travel in the same durable, sequenced path as values (section 8.7).
+
+| Key | Field | Type | Default | Description |
+|---:|---|---|---|---|
+| 0 | EventId | bin(16) | empty | Unique event GUID (section 5.2). The master deduplicates by it. |
+| 1 | SourceTagId | bin(16) / nil | nil | Tag the event belongs to, if any |
+| 2 | Severity | uint16 | 0 | 1 (lowest) to 1000 (highest), as in OPC UA |
+| 3 | Message | str | `""` | Human-readable text |
+| 4 | TimestampMs | int64 | 0 | Source time of the event |
+| 5 | Category | str / nil | nil | Free classification, for example `alarm`, `audit`, `process` |
+| 6 | RequiresAck | bool | false | An operator is expected to acknowledge it with `EventAck` (section 7.20) |
+| 7 | Active | bool | true | `false` reports that a condition returned to normal |
 
 ## 6. Session lifecycle
 
@@ -246,22 +288,29 @@ Node                                              Master
 
 1. The node opens the TCP connection and, if configured, completes the TLS 1.3 handshake.
 2. The node MUST send `Hello` as its first frame.
-3. The master validates `Hello`:
-   - If the master has an auth token configured and `Hello.AuthToken` does not match it, the master sends `HelloAck` with `Accepted = false` and a `RejectReason`, then closes the connection.
-   - If `NodeId` is empty or whitespace, the master rejects it the same way.
-   - If `Capabilities` contains a malformed restriction (section 6.4), the master rejects it the same way.
-   - Otherwise the master applies the negotiated capabilities, registers the node and sends `HelloAck` with `Accepted = true`.
+3. The master validates `Hello` in this order. At the first failure it sends `HelloAck` with `Accepted = false` and a `RejectReason`, then closes the connection:
+   1. The frame `Version` is supported: `unsupported-version`. This rejection also lists `SupportedVersions` (section 7.2).
+   2. `NodeId` is not empty or whitespace: `node-id-required`.
+   3. The credentials are valid for the authentication mode (section 11.1): `invalid-credentials`, `unknown-node`, `node-disabled` or `certificate-mismatch`.
+   4. `Capabilities` contains no malformed token (section 6.4): `invalid-capability`.
+   5. In a failover pair, no other master holds the lease for this NodeId: `leased-by-other-master` (section 8.8).
+
+   Otherwise the master applies the negotiated capabilities, registers the node and sends `HelloAck` with `Accepted = true`.
 4. The session is **established** once the node receives `HelloAck` with `Accepted = true`.
+
+`RejectReason` starts with one of the codes above, optionally followed by `: ` and text for humans. Nodes SHOULD act on the code only. A node that gets `leased-by-other-master` SHOULD try its next master endpoint.
 
 The master MUST complete the TLS handshake and receive a valid `Hello` within the handshake timeout (default 10 seconds), otherwise it closes the connection.
 
 ### 6.2 Messages allowed before the session is established
 
-Before a successful `Hello`, the master only processes `Hello` and `Ping`. All other frames MUST be ignored. The node MUST NOT send any frame other than `Hello` or `Ping` before it receives an accepting `HelloAck`.
+Before a successful `Hello`, the master only processes `Hello` and `Ping`. For any other frame it MUST NOT process the frame, SHOULD send `Error` with code `3` (`not-authenticated`) and MUST close the connection. The node MUST NOT send any frame other than `Hello` or `Ping` before it receives an accepting `HelloAck`.
 
 ### 6.3 Duplicate NodeId
 
-If a `Hello` arrives with a NodeId that is already registered on another connection, the master registers the new connection and closes the previous one ("newest wins"). This covers the common case where a node reconnects before the master has noticed that the old TCP connection is dead.
+If a `Hello` arrives with a NodeId that is already registered on another connection, the master registers the new connection and closes the previous one ("newest wins"). This covers the common case where a node reconnects before the master has noticed that the old TCP connection is dead. The previous session ends with reason `Replaced` (section 6.6).
+
+Newest wins applies only when the new connection proved the same identity. With per-node credentials or certificates (section 11.1) a valid `Hello` is that proof. In `Shared` mode any token holder can take over a NodeId, which is why `Shared` is a legacy mode.
 
 ### 6.4 Capability negotiation
 
@@ -274,10 +323,20 @@ Tokens are compared case-insensitively. A master MUST ignore tokens it does not 
 | `caps-v1` | Master | The master understands and honours the tokens in this table. |
 | `no-compression` | Node | The master MUST NOT set the `Compressed` flag on any frame to this node. |
 | `max-payload=<n>` | Node | The master MUST NOT send a frame whose payload exceeds `n` bytes to this node. `n` is a decimal integer of at least 512. Values above 4 194 304 are treated as 4 194 304. If the token appears more than once, the smallest value applies. |
+| `goodbye` | Both | The node may send `Goodbye` before a planned close (section 6.6). |
+| `window=<n>` | Both | Windowed delivery (section 8.1). The node offers up to `n` (decimal, 1 to 256) unacknowledged `TagDelta` batches in flight. The master answers with the window it grants, at most the offer. |
+| `lz4-block` | Both | Compressed payloads in both directions use the portable container (section 4.2.1). |
+| `no-crc` | Both | The CRC field is not computed or checked (section 3.3). TLS connections only. |
+| `master-delta` | Node | The node applies master → node `TagDelta` frames (section 7.3). |
+| `browse-v1` | Both | The node answers `BrowseReq` (sections 7.18 and 7.19). |
+| `events-v1` | Both | `TagDelta` may carry `Events`, and the master may send `EventAck` (section 8.7). |
+| `arrays-v1` | Both | Data types 10 to 13 are allowed (section 5.3). |
+
+For tokens marked "Both", the node offers the feature in `Hello` and the master returns the same token in `HelloAck` when it agrees. A feature is active only when it appears in both. A master MUST NOT return a token the node did not offer, except `caps-v1`. Section 16 lists every token, including informative ones.
 
 Rules:
 
-1. A malformed `max-payload` token (not a plain decimal number, or below 512) MUST cause the master to reject the `Hello`. The rejection itself is sent uncompressed and fits in 512 bytes.
+1. A malformed `max-payload` or `window` token (not a plain decimal number, or out of range) MUST cause the master to reject the `Hello` with `invalid-capability`. The rejection itself is sent uncompressed and fits in 512 bytes.
 2. The master MUST apply the negotiated restrictions before it registers the node, so that no frame, including a broadcast, reaches the node in a form it cannot read.
 3. In `HelloAck`, the master returns `caps-v1` followed by every restriction it applied, with `max-payload` carrying the effective value. Example: `["caps-v1", "no-compression", "max-payload=1024"]`.
 4. A master that predates negotiation returns no `Capabilities` field, which decodes as an empty array. A node that requested restrictions and does not find `caps-v1` in `HelloAck` MUST assume the master may send compressed frames up to 4 MiB. It SHOULD close the connection if it cannot handle them.
@@ -305,6 +364,39 @@ After `HelloAck`, the reference node:
 
 Only steps 1 and 5 are required for interoperability. A node MAY skip the others.
 
+### 6.6 Liveness and session end
+
+The master tracks the time of the last frame received on each established session.
+
+1. If no frame arrives for `HeartbeatIntervalSeconds × HeartbeatMissLimit` (reference: 5 s × 3 = 15 s), the master SHOULD send `Error` with code `7` (`heartbeat-timeout`) and MUST close the session. A node with nothing else to send therefore MUST send `Heartbeat` at the interval given in `HelloAck`.
+2. Both sides SHOULD enable TCP keepalive as a second safety net.
+3. Before closing a session on purpose (service stop, reconfiguration, firmware update), a node that negotiated `goodbye` SHOULD send `Goodbye` (section 7.17) and then close. The master closes the session as soon as it receives `Goodbye`.
+
+Every session end has exactly one reason, which the master reports to its application (reference: `OnNodeDisconnectedAsync`):
+
+| Reason | Cause |
+|---|---|
+| `Goodbye` | The node sent `Goodbye` |
+| `HeartbeatTimeout` | Rule 1 |
+| `Replaced` | A newer connection registered the same NodeId (section 6.3) |
+| `ProtocolError` | The master closed the session because of a protocol violation (section 13) |
+| `ConnectionLost` | The TCP or TLS connection ended without `Goodbye` |
+| `ServerStopping` | The master is shutting down |
+
+The master keeps the last known state of every node it has seen since it started: `Online` while a session is established, otherwise `Offline`, with the time of the last frame received (`LastSeen`).
+
+### 6.7 Pre-authentication limits
+
+So that unauthenticated peers cannot exhaust the master, the reference master applies these limits until `Hello` succeeds. All of them are configurable.
+
+| Limit | Reference default | When exceeded |
+|---|---|---|
+| Unauthenticated connections per remote IP | 32 | The **oldest** unauthenticated connection from that IP is closed, so a valid node can always get in |
+| Unauthenticated connections in total | 512 | The oldest unauthenticated connection overall is closed |
+| Failed `Hello` attempts per remote IP | 5 within 60 s | The IP is locked out for 2 s, doubling on each further failure up to 300 s. A connection from a locked-out IP gets `Error` code `6` (`rate-limited`) and is closed. |
+
+Every rejection is logged with its reason and remote address.
+
 ## 7. Messages
 
 | Type | Name | Direction | Section |
@@ -319,13 +411,17 @@ Only steps 1 and 5 are required for interoperability. A node MAY skip the others
 | `0x08` | SnapshotReq | Node → Master | 7.9 |
 | `0x09` | SnapshotResp | Master → Node | 7.10 |
 | `0x0A` | Subscribe | Node → Master | 7.11 |
-| `0x0B` | Error | Reserved | 7.12 |
+| `0x0B` | Error | Either | 7.12 |
 | `0x0C` | Ping | Node → Master | 7.13 |
 | `0x0D` | Pong | Master → Node | 7.13 |
 | `0x0E` | Ack | Either | 7.14 |
 | `0x0F` | TagDeltaAck | Master → Node | 7.4 |
 | `0x10` | HistoryBatch | Node → Master | 7.15 |
 | `0x11` | HistoryBatchAck | Master → Node | 7.16 |
+| `0x12` | Goodbye | Node → Master | 7.17 |
+| `0x13` | BrowseReq | Master → Node | 7.18 |
+| `0x14` | BrowseResp | Node → Master | 7.19 |
+| `0x15` | EventAck | Master → Node | 7.20 |
 
 A receiver MUST ignore frames with an unknown MessageType.
 
@@ -338,7 +434,7 @@ A receiver MUST ignore frames with an unknown MessageType.
 | 2 | Version | str | `""` | Node software version, informative |
 | 3 | Capabilities | array of str | `[]` | Receive restrictions (`no-compression`, `max-payload=<n>`, section 6.4) and informative feature tokens. Reference node always sends `tag-delta`, `heartbeat`, `snapshot`, `write`, `history-sync-v1`. |
 | 4 | TimestampMs | int64 | 0 | Node clock at send time |
-| 5 | AuthToken | str / nil | nil | Shared secret, see section 11 |
+| 5 | AuthToken | str / nil | nil | Shared or per-node secret, see section 11.1 |
 
 ### 7.2 HelloAck (`0x02`)
 
@@ -350,6 +446,7 @@ A receiver MUST ignore frames with an unknown MessageType.
 | 3 | Accepted | bool | false | Whether the session is established |
 | 4 | RejectReason | str / nil | nil | Set when `Accepted = false` |
 | 5 | Capabilities | array of str | `[]` | Capabilities the master honours for this node, starting with `caps-v1` (section 6.4). Empty from masters without negotiation support. |
+| 6 | SupportedVersions | array of uint8 | `[]` | Frame versions the master accepts. Always set by a 2.0 master; required when `RejectReason` is `unsupported-version`. |
 
 ### 7.3 TagDelta (`0x03`)
 
@@ -359,8 +456,9 @@ A receiver MUST ignore frames with an unknown MessageType.
 | 1 | BatchTimestampMs | int64 | 0 | Time the batch was created |
 | 2 | NodeSequence | int64 | 0 | Durable per-node sequence, see section 8. MUST be ≥ 1 for Node → Master. |
 | 3 | IsResyncBaseline | bool | false | Batch is a full-state baseline, see section 8.4 |
+| 4 | Events | array of EventItem / nil | nil | Events in this batch (section 5.6). Only with `events-v1`. A batch MAY carry events and no values. |
 
-**Master → Node.** The master MAY send `TagDelta` to nodes that subscribed to tags (section 7.11). These frames carry `NodeSequence = 0`, are not acknowledged and are not part of the reliable delivery mechanism. The reference node implementation currently ignores them (see section 15).
+**Master → Node.** A master → node `TagDelta` carries the current values of tags the node subscribed to (section 7.11) that the master received from **other** nodes, for example an interlock value that one PLC gateway needs from another. These frames carry `NodeSequence = 0`, are not acknowledged and are not part of the reliable delivery mechanism: a node that misses one gets the current values with its next `SnapshotReq`. The master MUST NOT echo a node's own values back to it. A node that offered `master-delta` MUST apply the values like `SnapshotResp` values; a node that did not offer it MAY ignore the frames.
 
 ### 7.4 TagDeltaAck (`0x0F`)
 
@@ -397,7 +495,9 @@ A receiver MUST ignore frames with an unknown MessageType.
 
 ### 7.7 Heartbeat (`0x06`)
 
-All fields are informative telemetry for the master's monitoring. A node MAY leave any of them at the default value.
+All fields are informative telemetry for the master's monitoring. A node MAY leave any of them at the default value, except `TimestampMs`, which a node with a real-time clock SHOULD set to its current time.
+
+**Clock skew.** The master compares `TimestampMs` with its own clock when the heartbeat arrives. If the difference exceeds a threshold (reference: 5 s, `ClockSkewThresholdSeconds`), the master reports it (reference: `OnClockSkewAsync`) and MAY mark the values of that node with quality `Uncertain` until the skew is gone (reference: `MarkClockSkewedValuesUncertain`). A `TimestampMs` of 0 means the node has no clock and is not checked. Masters older than 2.0 ignore the comparison, so no new field is needed.
 
 | Key | Field | Type | Default |
 |---:|---|---|---|
@@ -424,7 +524,9 @@ All fields are informative telemetry for the master's monitoring. A node MAY lea
 
 **DeviceInventory**: `[0] Id: str, [1] Name: str, [2] DriverId: str, [3] IsEnabled: bool, [4] HealthStatus: str, [5] LastSeenAtMs: int64`
 
-**TagInventory**: `[0] Id: str, [1] Name: str, [2] Description: str, [3] Unit: str, [4] CurrentValue: str / nil, [5] Quality: uint8, [6] DataType: str, [7] TimestampMs: int64`
+**TagInventory**: `[0] Id: str, [1] Name: str, [2] Description: str, [3] Unit: str, [4] CurrentValue: str / nil, [5] Quality: uint8, [6] DataType: str, [7] TimestampMs: int64, [8] Path: str / nil, [9] RangeLow: float64 / nil, [10] RangeHigh: float64 / nil, [11] Writable: bool, [12] Deadband: float64 / nil`
+
+Keys 8 to 12 are tag metadata (2.0): `Path` is hierarchical with `/` separators (`Site/Area/Device/Tag`), `RangeLow` and `RangeHigh` are the engineering range, `Writable` says whether the master may send `TagWriteCmd` for this tag, `Deadband` is the absolute change below which the node does not report a new value. `Id` is the tag GUID in text form when the tag is a LunaLink tag.
 
 ### 7.8 HeartbeatAck (`0x07`)
 
@@ -457,7 +559,26 @@ Each `Subscribe` replaces the node's previous subscription set. A node that neve
 
 ### 7.12 Error (`0x0B`)
 
-Reserved. Layout `[0] Code: int32, [1] Message: str`. The reference implementation does not send it. Receivers MUST NOT rely on it.
+| Key | Field | Type | Default | Description |
+|---:|---|---|---|---|
+| 0 | Code | int32 | 0 | See the table below |
+| 1 | Message | str | `""` | Text for logs, at most 200 characters |
+
+A side sends `Error` just before it closes the connection because of a protocol violation, so the peer can log a reason instead of a bare disconnect. A receiver MUST NOT expect a reply and SHOULD log it. `Error` never replaces an application-level ack: a rejected `TagDelta` is still answered with `TagDeltaAck`.
+
+| Code | Name | Sent when |
+|---:|---|---|
+| 1 | `bad-magic` | A frame header does not start with the magic |
+| 2 | `frame-too-large` | `PayloadLen` exceeds the receiver's limit |
+| 3 | `not-authenticated` | A frame other than `Hello` or `Ping` arrived before the session was established |
+| 4 | `unsupported-version` | The frame `Version` is not supported |
+| 5 | `decode-failed` | A payload could not be decompressed or decoded |
+| 6 | `rate-limited` | Pre-authentication limits (section 6.7) |
+| 7 | `heartbeat-timeout` | No frame within the liveness limit (section 6.6) |
+| 8 | `shutting-down` | The master is stopping |
+| 9 | `unauthorized-tag` | The node published a tag it does not own and the master is in `Reject` mode (section 11.2) |
+
+Receivers MUST accept unknown codes.
 
 ### 7.13 Ping (`0x0C`) and Pong (`0x0D`)
 
@@ -497,6 +618,48 @@ When a frame with the `RequiresAck` flag arrives, the receiver MUST send `Ack` w
 | 1 | Accepted | bool | false | Batch was stored by the master |
 | 2 | Error | str / nil | nil | Reason when rejected |
 
+### 7.17 Goodbye (`0x12`)
+
+| Key | Field | Type | Default | Description |
+|---:|---|---|---|---|
+| 0 | Reason | str / nil | nil | Why the node is closing, at most 200 characters, for example `service-stop` |
+
+Sent by a node that negotiated `goodbye`, immediately before a planned close. Not acknowledged. Batches still in the outbox stay there and are sent after the next connection.
+
+### 7.18 BrowseReq (`0x13`)
+
+| Key | Field | Type | Default | Description |
+|---:|---|---|---|---|
+| 0 | RequestId | str | `""` | Correlates the responses |
+| 1 | Offset | int32 | 0 | Index of the first tag to return |
+| 2 | MaxItems | int32 | 0 | Most tags per response; 0 lets the node choose |
+| 3 | PathPrefix | str / nil | nil | Only tags whose `Path` starts with it |
+
+Sent by the master only to nodes that negotiated `browse-v1`.
+
+### 7.19 BrowseResp (`0x14`)
+
+| Key | Field | Type | Default | Description |
+|---:|---|---|---|---|
+| 0 | RequestId | str | `""` | From `BrowseReq` |
+| 1 | Tags | array of TagInventory | `[]` | Tag metadata, see section 7.7 |
+| 2 | HasMore | bool | false | More tags follow after `NextOffset` |
+| 3 | NextOffset | int32 | 0 | `Offset` for the next `BrowseReq` |
+| 4 | Error | str / nil | nil | Set if the node could not browse |
+
+A node answers every `BrowseReq` with one `BrowseResp`. It MUST keep each response within 4 MiB; a node with a small transmit buffer returns fewer tags and sets `HasMore`. The master pages through the tag list by repeating `BrowseReq` with `NextOffset` until `HasMore = false`.
+
+### 7.20 EventAck (`0x15`)
+
+| Key | Field | Type | Default | Description |
+|---:|---|---|---|---|
+| 0 | EventId | bin(16) | empty | Event being acknowledged |
+| 1 | AckedBy | str / nil | nil | Operator or system that acknowledged |
+| 2 | AckedAtMs | int64 | 0 | Time of the acknowledgement |
+| 3 | Comment | str / nil | nil | Optional text |
+
+Sent by the master to nodes that negotiated `events-v1`. Not acknowledged at the transport level; the master repeats it after a reconnect if its application still considers the event unacknowledged.
+
 ## 8. Reliable telemetry delivery
 
 ### 8.1 Node outbox
@@ -504,7 +667,8 @@ When a frame with the `RequiresAck` flag arrives, the receiver MUST send `Ack` w
 1. Before sending, the node MUST persist each batch of tag values in a durable outbox and assign it the next **NodeSequence**.
 2. NodeSequence is a per-node, strictly increasing integer starting at 1. It MUST survive restarts, power loss and reconnections. It MUST NOT be reset while the NodeId stays the same (see section 8.6).
 3. A batch MUST stay in the outbox until the master acknowledges it with `TagDeltaAck` where `Accepted = true`. A TCP-level success or a transport `Ack` is not enough.
-4. The node MUST send batches in ascending NodeSequence order. The reference node uses stop-and-wait: it sends one batch and waits for its `TagDeltaAck` before sending the next. Pipelining is not recommended in version 1, because a rejected batch invalidates every batch sent after it.
+4. The node MUST send batches in ascending NodeSequence order. Without `window` (section 6.4) the node uses stop-and-wait: it sends one batch and waits for its `TagDeltaAck` before sending the next.
+   With a granted window `w`, the node MAY have up to `w` batches sent and not yet acknowledged. The master processes and acknowledges them strictly in order, as before. If any `TagDeltaAck` in the window has `Accepted = false`, the node MUST discard every later ack of that window, go back to `ExpectedSequence` and send again from there (go-back-N); batches the master already processed are recognised as duplicates. The window never weakens ordering or duplicate detection: they are enforced by the master per batch.
 5. If no `TagDeltaAck` arrives within the ACK timeout (reference default 5 s), the node keeps the batch and retries it with exponential backoff (reference: `min(2^attempts, 60)` seconds).
 
 ### 8.2 Master inbox
@@ -525,7 +689,12 @@ The master persists, per NodeId, the highest NodeSequence it has fully processed
 
 ### 8.3 Delivery semantics
 
-The master stores `last` **after** handing the values to the application. A crash between the two leads to the batch being processed again after reconnection. Delivery to the master application is therefore **at least once**. Master applications SHOULD treat writes keyed by `(TagId, TimestampMs)` as idempotent.
+The master supports two modes, chosen by the master application. Nothing changes on the wire.
+
+| Mode | How | Delivery to the application |
+|---|---|---|
+| Default | The master stores `last` in its own inbox **after** handing the values to the application. A crash between the two leads to the batch being processed again after reconnection. | At least once. Applications SHOULD treat writes keyed by `(TagId, TimestampMs)` as idempotent. |
+| Transactional | The application stores the values and `last` **in the same transaction** of its own database (reference: an `ILunaLinkInboxStore` that also implements `ILunaLinkTransactionalInbox`). | Exactly once. Either both are stored or neither is, so a retried batch is always recognised as a duplicate. |
 
 ### 8.4 Gap recovery and full-state resync
 
@@ -549,6 +718,24 @@ The reference node limits the outbox by size (default 512 MiB) and age (default 
 ### 8.6 Restarting the sequence is unsafe
 
 If a node restarts with a lower NodeSequence than it used before, the master classifies the new batches as duplicates (`s ≤ last`) and answers `Accepted = true`. The node then deletes them. **The data is lost silently.** A node that cannot guarantee a persistent counter MUST follow the high-water-mark scheme in section 14.3.
+
+### 8.7 Events
+
+Events (section 5.6) are written to the node outbox together with, or instead of, tag values and are sent in `TagDelta` key 4. They therefore inherit every delivery rule of this section: durable on the node, ordered, never deleted before `TagDeltaAck`, and processed once per `NodeSequence` by the master.
+
+1. A node MUST NOT put events in a batch for a master that did not return `events-v1`, because an older master ignores unknown fields and would acknowledge the batch. The reference node keeps such events in a separate durable queue and moves them into the outbox once a master with `events-v1` accepts the session.
+2. The master additionally deduplicates by `EventId`, so an event that reaches it twice (for example in a resync baseline) is reported to the application once.
+3. A resync baseline (section 8.4) MUST carry every event still in the batches it replaces: unlike values, events cannot be rebuilt from current state.
+4. When an operator acknowledges an event with `RequiresAck = true`, the master sends `EventAck`. The node reports it to its application (reference: `OnEventAcknowledgedAsync`).
+
+### 8.8 Master failover
+
+A deployment MAY run two or more masters that share their inbox state.
+
+1. The node has an ordered list of master endpoints. It connects to the first. If the connection fails or the master rejects it with `leased-by-other-master`, it tries the next one, and wraps around after the last.
+2. The masters share `last` per NodeId through a shared inbox store (reference: `ILunaLinkInboxStore` backed by one database).
+3. Only one master may serve a NodeId at a time. A master takes a **lease** on the NodeId in the shared store when it accepts `Hello`, renews it with every heartbeat and releases it when the session ends. A lease that is not renewed expires after `LeaseSeconds` (reference: 15 s). A master MUST reject a `Hello` with `leased-by-other-master` while another master holds a valid lease.
+4. Because the inbox is shared, the standby master continues exactly where the failed master stopped: batches the failed master processed are duplicates, the others are processed once.
 
 ## 9. Remote writes
 
@@ -586,10 +773,35 @@ Reference node modes (`HistorySyncMode`), node-local configuration:
 ## 11. Security
 
 - **Transport security.** Without TLS, every frame, including `Hello.AuthToken`, travels in clear text. Deployments outside a physically protected network MUST enable TLS.
-- **Authentication.** The master authenticates nodes by a shared `AuthToken` and, optionally, by client certificate. The master MUST compare tokens in constant time. The reference master compares SHA-256 digests with a constant-time comparison.
-- **Node identity.** A shared token proves membership, not identity. Any holder of the token can register under any NodeId (section 6.3). Per-node credentials are planned (section 15).
-- **Pre-authentication surface.** Before `Hello` succeeds, the master answers only `Ping` and closes connections that do not authenticate within the handshake timeout.
-- **Server authentication.** Nodes SHOULD validate the master's certificate. Disabling validation is only acceptable for testing.
+- **Pre-authentication surface.** Before `Hello` succeeds, the master answers only `Ping`, closes connections that do not authenticate within the handshake timeout and applies the limits of section 6.7.
+- **Server authentication.** Nodes SHOULD validate the master's certificate, by CA or by pinning its public key. Disabling validation is only acceptable for testing.
+
+### 11.1 Authentication modes
+
+| Mode | Proof | Identity | Use |
+|---|---|---|---|
+| `Shared` | `AuthToken` equals the master's shared token | Membership only: any token holder can register as any NodeId | Legacy, single trusted site |
+| `PerNode` | `AuthToken` matches a token registered for **this** NodeId | NodeId | Default for new installations |
+| `Certificate` | mutual TLS, and the client certificate is bound to the NodeId | NodeId | Highest assurance; no token on the wire |
+
+Rules:
+
+1. The master keeps a **node registry**. Each entry holds the NodeId, the SHA-256 digests of up to two active tokens (never the tokens themselves), an optional certificate thumbprint, an enabled flag and the node's tag permissions (section 11.2).
+2. Tokens MUST be compared in constant time. The reference master compares SHA-256 digests with a constant-time comparison.
+3. Two active tokens per node allow rotation without downtime: register the new token, reconfigure the node, then remove the old token. Both are valid in between.
+4. In `Certificate` mode, the client certificate MUST chain to a trusted CA and its subject CN, or a SAN URI of the form `urn:lunalink:node:<NodeId>`, MUST equal `Hello.NodeId`. If the registry entry has a thumbprint, it MUST match as well. In `PerNode` mode a registered thumbprint is checked too when the node presents a certificate.
+5. A disabled entry is rejected with `node-disabled`, an unknown NodeId with `unknown-node`, a wrong token with `invalid-credentials`, a certificate that is not bound to the NodeId with `certificate-mismatch`. Failed attempts count towards the lockout in section 6.7.
+
+### 11.2 Authorization
+
+The registry entry also states which tags a node may publish and which of them the master may write:
+
+- `OwnedTags`: tag GUIDs, or tag path prefixes ending in `/` or `*`. Empty means the node may publish any tag.
+- `WritableTags`: the same syntax. Empty means no tag of this node is writable.
+
+The master checks every value in `TagDelta` and `HistoryBatch` against `OwnedTags`. In `Reject` mode it drops the whole batch, sends `TagDeltaAck` with `Accepted = false` and `Error = "unauthorized-tag"`, and closes the session with `Error` code 9. In `Log` mode it drops only the unauthorized values and processes the rest. `Off` disables the check. Every violation is reported to the application (reference: `OnUnauthorizedTagAsync`).
+
+The master refuses a write to a tag that is not in `WritableTags` with status `Failed`, without sending anything to the node.
 
 ## 12. Limits and timeouts
 
@@ -598,7 +810,14 @@ Reference node modes (`HistorySyncMode`), node-local configuration:
 | Max payload size | 4 MiB (after compression) | Per node, down to 512 bytes, via `max-payload` (section 6.4) |
 | Compression threshold | 256 bytes | Per node, off via `no-compression` (section 6.4) |
 | Master handshake timeout (TLS + Hello) | 10 s | `HandshakeTimeoutSeconds` |
-| Heartbeat interval | 5 s | Sent in `HelloAck` |
+| Heartbeat interval | 5 s | `HeartbeatIntervalSeconds`, sent in `HelloAck` |
+| Liveness limit (master) | 3 missed heartbeats | `HeartbeatMissLimit` |
+| Clock skew threshold (master) | 5 s | `ClockSkewThresholdSeconds` |
+| Delivery window | 1 (stop-and-wait); reference node offers 16, master grants up to 64 | `DeliveryWindow`, `MaxDeliveryWindow` |
+| Failover lease | 15 s | `LeaseSeconds` |
+| Unauthenticated connections | 32 per IP, 512 in total | `MaxUnauthenticatedConnectionsPerIp`, `MaxUnauthenticatedConnections` |
+| Failed Hello lockout | 5 failures in 60 s, then 2 s doubling to 300 s | `FailedHelloLimit`, `FailedHelloWindowSeconds` |
+| Array or blob value | 1 MiB | `MaxArrayValueBytes` |
 | Transport `Ack` timeout | 3 s | No |
 | `TagDeltaAck` timeout (node) | 5 s | `AckTimeoutSeconds` |
 | `HistoryBatchAck` timeout (node) | 2 × `AckTimeoutSeconds` | |
@@ -613,13 +832,14 @@ Reference node modes (`HistorySyncMode`), node-local configuration:
 
 | Condition | Required behaviour |
 |---|---|
-| Magic mismatch | Close the connection. The stream cannot be resynchronised. |
-| `PayloadLen` > 4 MiB | Close the connection. |
-| CRC mismatch | Discard the frame and continue reading. The frame length has already been consumed, so the stream stays aligned. |
+| Magic mismatch | Send `Error` 1, close the connection. The stream cannot be resynchronised. |
+| `PayloadLen` above the receiver's limit | Send `Error` 2, close the connection. |
+| CRC mismatch | Discard the frame and continue reading. The frame length has already been consumed, so the stream stays aligned. Not checked with `no-crc`. |
 | Unknown `MessageType` | Ignore the frame. |
-| Unknown `Version` | Reserved for future use. Version 1 receivers do not check it. Senders MUST send `1`. |
+| Unsupported `Version` in `Hello` | Reject with `HelloAck { Accepted = false, RejectReason = "unsupported-version", SupportedVersions = [1] }` and close. |
+| Unsupported `Version` in any other frame | Send `Error` 4, close the connection. |
 | Payload fails to decompress or decode | Ignore the message. The reference master logs the error and keeps the connection. |
-| Frame received before the session is established | Ignore it (section 6.2). |
+| Frame received before the session is established | Send `Error` 3, close the connection (section 6.2). |
 
 Because every reliable exchange is confirmed by an application-level ack, ignoring a frame never causes data loss: the sender times out and retries.
 
@@ -672,18 +892,35 @@ This costs one flash write every K batches and never reuses a sequence number. V
 - `TagDeltaItem` with a 4-byte value and no name encodes to about 40 bytes. A 1 KB payload carries about 25 values.
 - Keep batches small and send them stop-and-wait, as in section 8.1.
 
-## 15. Known gaps and proposals for version 2 (informative)
+## 15. Known gaps (informative)
 
-| Topic | Current state | Proposal |
-|---|---|---|
-| Version check | Receivers ignore `Version` | Reject unsupported versions in `HelloAck` |
-| Error message | `0x0B` defined but unused | Use it for protocol violations before closing |
-| Node identity | Shared token, newest connection wins | Per-node tokens or certificates bound to NodeId |
-| Master → node `TagDelta` | Master sends them, reference node ignores them | Define the handler or remove the broadcast |
-| Liveness | Master relies on TCP to detect dead nodes | Close sessions that miss several heartbeats |
-| Fragmentation | `IsFragment` reserved | Specify, or drop the flag |
-| Compression container | Tied to K4os `LZ4Pickler` | Plain LZ4 block with an explicit uncompressed-length prefix |
-| CRC16 | Redundant over TCP and TLS | Keep for links via serial or radio gateways, otherwise optional |
+Every gap listed in revision 1.1 is closed in revision 2.0. New proposals are collected as issues with the "Protocol proposal" template in the reference implementation's repository, and are added here once accepted.
+
+## 16. Capability token registry
+
+Every token used in `Hello.Capabilities` or `HelloAck.Capabilities`. Third parties that need a private token MUST prefix it with `x-<vendor>-` (for example `x-acme-fastpath`), so it can never collide with a future standard token. New standard tokens are added only through a revision of this document.
+
+| Token | Kind | Since | Section |
+|---|---|---|---|
+| `caps-v1` | Master marker | 1.1 | 6.4 |
+| `no-compression` | Restriction | 1.1 | 6.4 |
+| `max-payload=<n>` | Restriction | 1.1 | 6.4 |
+| `goodbye` | Feature | 2.0 | 6.6 |
+| `window=<n>` | Feature | 2.0 | 8.1 |
+| `lz4-block` | Feature | 2.0 | 4.2.1 |
+| `no-crc` | Feature | 2.0 | 3.3 |
+| `master-delta` | Feature | 2.0 | 7.3 |
+| `browse-v1` | Feature | 2.0 | 7.18 |
+| `events-v1` | Feature | 2.0 | 8.7 |
+| `arrays-v1` | Feature | 2.0 | 5.3 |
+| `tag-delta`, `heartbeat`, `snapshot`, `write`, `history-sync-v1` | Informative | 1.0 | 7.1 |
+
+## 17. Versioning and deprecation policy
+
+- **Document revisions** follow `MAJOR.MINOR`. A minor revision only adds optional, negotiated features or clarifies text. A major revision may deprecate features. Every revision is listed in the [changelog](CHANGELOG.md).
+- **Frame version** (`Version` byte) changes only if the frame layout itself changes. Revision 2.0 keeps frame version 1: every new feature is negotiated with a capability token, so 1.x nodes and masters keep working unchanged.
+- **Deprecation.** A deprecated feature is marked as such in this document and stays supported for at least one further major revision before it can be removed. Removal never changes the meaning of an existing field or message type; numbers are never reused.
+- **Proposals** are made as issues with the "Protocol proposal" template and need a reference implementation and test vectors before they are accepted.
 
 ## Appendix A: Test vectors
 
