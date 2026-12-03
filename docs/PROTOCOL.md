@@ -47,8 +47,10 @@ Roles:
 
 | Role | Connects | Count |
 |---|---|---|
-| Master | Listens on a TCP port (default 7788) | One per deployment |
+| Master | Listens on a TCP port (default 7788) | One per deployment, or two or more in a failover group (section 8.8) |
 | Node | Connects to the master | Many |
+
+In a failover group, a node is served by one master at a time.
 
 A node is identified by its **NodeId**, a string that MUST stay stable for the lifetime of the node, including across restarts. Durable delivery state on both sides is keyed by NodeId.
 
