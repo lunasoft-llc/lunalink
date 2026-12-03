@@ -244,6 +244,25 @@ public class SparkplugBridgeTests
         MetricNamed(rebirth, "Plant/Line1/Temp").FloatValue.Should().Be(30f);
     }
 
+    // Found with a Sparkplug host outside the test suite: the master also calls OnNodeHelloAsync on every heartbeat
+    // (with an empty node name), and each call used to trigger a browse and a new NBIRTH.
+    [Fact]
+    public async Task Heartbeat_DoesNotTriggerARebirth()
+    {
+        await using var broker = await TestBroker.StartAsync();
+        await using var master = await TestMaster.StartAsync(Bridges.Sparkplug(broker));
+        await using var node = await TestNode.StartAsync(master.Port, "node-a", PlantNode());
+        await broker.WaitForAsync(NBirth);
+
+        for (var i = 0; i < 3; i++)
+            await master.Bridge.OnNodeHelloAsync("node-a", "", "127.0.0.1:1", CancellationToken.None);
+        await node.SendAsync((TempId, "Temp", 31f, LunaLinkDataType.Float32));
+        await broker.WaitForAsync(NData);
+        await Task.Delay(500);
+
+        broker.Topic(NBirth).Should().ContainSingle();
+    }
+
     [Fact]
     public async Task UnknownTag_IsIntroducedByANewBirth()
     {

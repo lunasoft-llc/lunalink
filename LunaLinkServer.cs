@@ -88,7 +88,16 @@ public sealed class LunaLinkServer : BackgroundService
 
         await _inbox.InitializeAsync(stoppingToken);
         _listener = new TcpListener(IPAddress.Any, _options.Port);
-        _listener.Start();
+        try
+        {
+            _listener.Start();
+        }
+        catch (SocketException ex)
+        {
+            // Without a generic host nobody observes this task, so say it here: the master is not running.
+            _logger.LogCritical(ex, "LunaLink: Cannot listen on port {Port} ({Error}). The master is not running.", _options.Port, ex.SocketErrorCode);
+            throw;
+        }
         IsListening = true;
         _logger.LogInformation("LunaLink Server listening on port {Port} (auth mode {AuthMode})", _options.Port, _options.AuthMode);
 

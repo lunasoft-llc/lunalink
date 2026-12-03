@@ -344,6 +344,37 @@ public sealed class SecurityReviewTests
         (await node2.HelloAsync("bad\nid", "test-token")).RejectReason.Should().StartWith("node-id-required");
     }
 
+    // Found while testing the extensions: a master whose port was taken failed without any log line.
+    [Fact]
+    public async Task PortInUse_IsLoggedAsCritical()
+    {
+        using var blocker = new TcpListener(IPAddress.Any, 0);
+        blocker.Start();
+        var port = ((IPEndPoint)blocker.LocalEndpoint).Port;
+        var logger = new CapturingLogger();
+        var server = new LunaLinkServer(logger, Options.Create(new LunaLinkOptions
+        {
+            Port = port, AuthToken = "t", InboxPath = Path.Combine(TestPaths.NewDir(), "inbox.db")
+        }), new LunaLinkNodeTracker(NullLogger<LunaLinkNodeTracker>.Instance), new RecordingServerCallback());
+        await server.StartAsync(CancellationToken.None);
+        await ServerIntegrationTests.WaitUntilAsync(() => logger.Critical.Count > 0, "no critical log", 5000);
+        server.IsListening.Should().BeFalse();
+        logger.Critical[0].Should().Contain($"Cannot listen on port {port}");
+        server.Dispose();
+    }
+
+    private sealed class CapturingLogger : Microsoft.Extensions.Logging.ILogger<LunaLinkServer>
+    {
+        public List<string> Critical { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == Microsoft.Extensions.Logging.LogLevel.Critical) lock (Critical) Critical.Add(formatter(state, exception));
+        }
+    }
+
     // L6
     [Theory]
     [InlineData("node-x", "ta")]

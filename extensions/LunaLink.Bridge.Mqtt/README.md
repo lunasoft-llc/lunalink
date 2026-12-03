@@ -2,7 +2,7 @@
 
 An MQTT bridge for [LunaLink](https://github.com/lunasoft-llc/lunalink). It runs next to your LunaLink master and mirrors everything the nodes report to an MQTT broker, either as plain JSON topics or as Sparkplug B edge nodes that an Ignition (MQTT Engine), HiveMQ or similar host application can discover.
 
-> **Verification status.** This package is tested against an in-process MQTT broker (MQTTnet) and a protobuf decoder built from the Eclipse Tahu `sparkplug_b.proto`. It has **not yet been verified with Ignition** (or any other Sparkplug host). Treat the Sparkplug B mode as a preview until you have run it against your own host.
+> **Verification status.** This package is tested against an in-process MQTT broker (MQTTnet) and a protobuf decoder built from the Eclipse Tahu `sparkplug_b.proto`, and against Eclipse Mosquitto with [pysparkplug](https://github.com/matteosox/pysparkplug), an independent Sparkplug B implementation, acting as the host application. The pysparkplug check covers NBIRTH, NDATA sequence numbers, rebirth, NCMD writes and the NDEATH will (20 of 20 passed, see [interop](../interop/README.md)). It has **not yet been verified with Ignition MQTT Engine**. Treat the Sparkplug B mode as a preview until you have run it against your own host.
 
 ## How it fits in
 

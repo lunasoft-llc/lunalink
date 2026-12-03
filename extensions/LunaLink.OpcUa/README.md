@@ -2,7 +2,7 @@
 
 An OPC UA server facade for [LunaLink](https://github.com/lunasoft-llc/lunalink). It runs next to a LunaLink master and publishes every tag of every connected node as an OPC UA variable, so SCADA clients, historians and any OPC UA client can read, subscribe to and (where allowed) write LunaLink tags without knowing the LunaLink protocol.
 
-Status: preview (`2.0.0-preview.1`). Tested with the OPC Foundation .NET client in-process; **not yet verified with UaExpert** or any other third-party client.
+Status: preview (`2.0.0-preview.1`). Tested with the OPC Foundation .NET client in-process and with [asyncua](https://github.com/FreeOpcUa/opcua-asyncio), an independent OPC UA client (see [interop](../interop/README.md)). **Not yet verified with UaExpert.**
 
 ## Address space
 
@@ -120,5 +120,6 @@ The newest major version of the stack at the time of writing is 2.0.x, with brea
 ## Verification status
 
 - Tested in-process with the OPC Foundation .NET client (`OPCFoundation.NetStandard.Opc.Ua.Client`): browse (units, ranges, descriptions, data types, access levels), read with quality and source timestamp, subscription with change notification, write to a writable tag (reaches the node callback), write refused for read-only tags, node offline and reconnect, SignAndEncrypt session with an auto-created certificate, user name login, dependency injection wiring.
-- **Not yet verified with UaExpert**, with other third-party OPC UA clients, or against the OPC UA conformance test tool. Expect small interoperability issues (for example units shown without a UNECE unit id).
+- Tested with asyncua 2.1.0, a client independent of the OPC Foundation stack, over the network: endpoints, browse, data types, description, `EngineeringUnits`, `EURange`, `AnalogItemType`, read with quality and source timestamp, subscription, writes (accepted, rejected by the node, refused as read-only), Security None and Basic256Sha256 SignAndEncrypt with a client certificate, user name login and a wrong password. 36 of 36 checks passed (`extensions/interop/opcua_check.py`).
+- **Not yet verified with UaExpert** or against the OPC UA conformance test tool. Expect small interoperability issues (for example units shown without a UNECE unit id).
 - Performance under thousands of tags and many subscriptions has not been measured.
