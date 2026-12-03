@@ -25,6 +25,16 @@ public sealed class LunaLinkNodeTracker
 {
     private readonly ConcurrentDictionary<string, NodeState> _nodes = new();
     private readonly ConcurrentDictionary<string, LunaLinkNodeStatus> _status = new();
+    private readonly ConcurrentDictionary<Guid, string> _tagOwners = new();
+
+    /// <summary>Most tags one browse may collect, so a node cannot make the master accumulate without limit.</summary>
+    public const int MaxBrowseItems = 200_000;
+
+    internal void SetEntry(string nodeId, LunaLinkConnection connection, LunaLinkNodeEntry? entry)
+    {
+        if (_nodes.TryGetValue(nodeId, out var state) && ReferenceEquals(state.Connection, connection))
+            _nodes.TryUpdate(nodeId, state with { Entry = entry }, state);
+    }
     private readonly ConcurrentDictionary<string, TaskCompletionSource<BrowseRespMessage>> _pendingBrowse = new();
     private readonly ILogger<LunaLinkNodeTracker> _logger;
 
@@ -123,6 +133,11 @@ public sealed class LunaLinkNodeTracker
     }
 
     /// <summary>State of a node seen since the master started, or null if never seen.</summary>
+    /// <summary>The node a TagId is bound to under name-based ownership (spec section 11.2), if known.</summary>
+    public string? GetTagOwner(Guid tagId) => _tagOwners.TryGetValue(tagId, out var owner) ? owner : null;
+
+    internal void RecordTagOwner(Guid tagId, string nodeId) => _tagOwners[tagId] = nodeId;
+
     public LunaLinkNodeStatus? GetNodeStatus(string nodeId)
     {
         if (!_status.TryGetValue(nodeId, out var s)) return null;
@@ -139,7 +154,8 @@ public sealed class LunaLinkNodeTracker
     {
         if (_nodes.TryGetValue(nodeId, out var state))
         {
-            _nodes[nodeId] = state with
+            // TryUpdate: a stale connection's update must not overwrite a newer registration.
+            _nodes.TryUpdate(nodeId, state with
             {
                 LastHeartbeat = DateTimeOffset.UtcNow,
                 CpuPercent = hb.CpuPercent,
@@ -154,14 +170,14 @@ public sealed class LunaLinkNodeTracker
                 ReconnectCount = hb.ReconnectCount,
                 Devices = hb.Devices,
                 Tags = hb.Tags
-            };
+            }, state);
         }
     }
 
     internal void SetClockSkew(string nodeId, TimeSpan? skew)
     {
         if (_nodes.TryGetValue(nodeId, out var state))
-            _nodes[nodeId] = state with { ClockSkew = skew };
+            _nodes.TryUpdate(nodeId, state with { ClockSkew = skew }, state);
     }
 
     public IReadOnlyList<NodeState> GetAllNodes() => _nodes.Values.ToList();
@@ -172,26 +188,30 @@ public sealed class LunaLinkNodeTracker
     public void RecordSequenceGap(string nodeId, long expected, long received)
     {
         if (_nodes.TryGetValue(nodeId, out var state))
-            _nodes[nodeId] = state with
+            // TryUpdate: a stale connection's update must not overwrite a newer registration.
+            _nodes.TryUpdate(nodeId, state with
             {
                 SequenceGapCount = state.SequenceGapCount + 1,
                 LastExpectedSequence = expected,
                 LastReceivedSequence = received
-            };
+            }, state);
     }
 
     public void ResolveSequenceGap(string nodeId)
     {
         if (_nodes.TryGetValue(nodeId, out var state))
-            _nodes[nodeId] = state with
+            // TryUpdate: a stale connection's update must not overwrite a newer registration.
+            _nodes.TryUpdate(nodeId, state with
             {
                 SequenceGapCount = 0,
                 LastExpectedSequence = null,
                 LastReceivedSequence = null
-            };
+            }, state);
     }
 
-    private readonly ConcurrentDictionary<uint, TaskCompletionSource<TagWriteAckMessage>> _pendingWrites = new();
+    private readonly ConcurrentDictionary<uint, PendingWrite> _pendingWrites = new();
+
+    private sealed record PendingWrite(string NodeId, string? CommandId, TaskCompletionSource<TagWriteAckMessage> Completion);
 
     /// <summary>
     /// Sends a write command to a specific node and waits for the write acknowledgement.
@@ -235,7 +255,10 @@ public sealed class LunaLinkNodeTracker
         if (!cmd.QueryOnly && state.Entry != null)
         {
             var tagId = cmd.TagId is { Length: 16 } ? new Guid(cmd.TagId) : Guid.Empty;
-            if (!LunaLinkNodeRegistry.Covers(state.Entry.WritableTags, tagId, cmd.TagName, whenEmpty: false))
+            // A name pattern only counts if the TagId is not bound to another node (spec section 11.2).
+            var owner = GetTagOwner(tagId);
+            if (!LunaLinkNodeRegistry.Covers(state.Entry.WritableTags, tagId, cmd.TagName, whenEmpty: false) ||
+                (owner != null && owner != nodeId))
             {
                 _logger.LogWarning("LunaLinkNodeTracker: Write to tag {TagId} ({TagName}) of node '{NodeId}' refused: tag is not writable.",
                     tagId, cmd.TagName, nodeId);
@@ -250,7 +273,7 @@ public sealed class LunaLinkNodeTracker
         }
 
         var tcs = new TaskCompletionSource<TagWriteAckMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pendingWrites[cmd.SeqRef] = tcs;
+        _pendingWrites[cmd.SeqRef] = new PendingWrite(nodeId, cmd.CommandId, tcs);
 
         try
         {
@@ -296,12 +319,31 @@ public sealed class LunaLinkNodeTracker
     /// Called by LunaLinkServer when a TagWriteAck frame arrives from a node.
     /// Resolves the pending TaskCompletionSource for the matching SeqRef.
     /// </summary>
+    [Obsolete("Use the overload with the sending node: an ack is only accepted from the node the command went to.")]
     public void ResolveWriteAck(TagWriteAckMessage ack)
     {
-        if (_pendingWrites.TryGetValue(ack.SeqRef, out var tcs))
+        if (_pendingWrites.TryGetValue(ack.SeqRef, out var pending))
+            ResolveWriteAck(pending.NodeId, ack);
+    }
+
+    /// <summary>
+    /// Resolves a pending write with an ack received from <paramref name="fromNodeId"/>. The ack must come
+    /// from the node the command was sent to and carry its CommandId; anything else is ignored, so one node
+    /// cannot forge the outcome of a write to another.
+    /// </summary>
+    public bool ResolveWriteAck(string fromNodeId, TagWriteAckMessage ack)
+    {
+        if (!_pendingWrites.TryGetValue(ack.SeqRef, out var pending)) return false;
+        if (!string.Equals(pending.NodeId, fromNodeId, StringComparison.Ordinal) ||
+            // 1.0 nodes do not echo CommandId; when an ack carries one it must match.
+            (pending.CommandId != null && !string.IsNullOrEmpty(ack.CommandId) &&
+             !string.Equals(pending.CommandId, ack.CommandId, StringComparison.Ordinal)))
         {
-            tcs.TrySetResult(ack);
+            _logger.LogWarning("LunaLinkNodeTracker: Ignored write ack for SeqRef {SeqRef} from node '{From}': it does not match the pending command.",
+                ack.SeqRef, fromNodeId);
+            return false;
         }
+        return pending.Completion.TrySetResult(ack);
     }
 
     /// <summary>
@@ -318,7 +360,7 @@ public sealed class LunaLinkNodeTracker
 
         var result = new List<LunaLinkTagInventory>();
         var offset = 0;
-        for (var page = 0; page < 100_000; page++)
+        for (var page = 0; page < 10_000; page++)
         {
             var requestId = Guid.NewGuid().ToString("N");
             var tcs = new TaskCompletionSource<BrowseRespMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -338,6 +380,8 @@ public sealed class LunaLinkNodeTracker
                 var resp = await tcs.Task.WaitAsync(timeout.Token);
                 if (resp.Error != null) throw new InvalidOperationException($"Node '{nodeId}' could not browse: {resp.Error}");
                 result.AddRange(resp.Tags);
+                if (result.Count > MaxBrowseItems)
+                    throw new InvalidOperationException($"Node '{nodeId}' returned more than {MaxBrowseItems} tags; browse aborted.");
                 if (!resp.HasMore || resp.NextOffset <= offset) break;
                 offset = resp.NextOffset;
             }
@@ -405,11 +449,24 @@ public sealed class LunaLinkNodeTracker
                             skipped, n.NodeId);
                     foreach (var chunk in chunks)
                     {
-                        await conn.SendAsync(conn.BuildMessageFrame(LunaLinkMessageType.TagDelta, new TagDeltaMessage
+                        var frame = conn.BuildMessageFrame(LunaLinkMessageType.TagDelta, new TagDeltaMessage
                         {
                             Deltas = chunk,
                             BatchTimestampMs = delta.BatchTimestampMs
-                        }), ct);
+                        });
+                        if (onlyMasterDeltaNodes)
+                        {
+                            // Forwarded values are best effort: drop them for a node that is not reading.
+                            if (!conn.TrySend(frame))
+                            {
+                                LunaLinkTelemetry.ForwardDrops.Add(chunk.Length);
+                                _logger.LogDebug("LunaLinkNodeTracker: Node '{NodeId}' is not reading; {Count} forwarded values dropped.", n.NodeId, chunk.Length);
+                            }
+                        }
+                        else
+                        {
+                            await conn.SendAsync(frame, ct);
+                        }
                     }
                 }
                 catch (Exception ex)

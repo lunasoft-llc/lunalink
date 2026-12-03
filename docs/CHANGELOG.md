@@ -14,6 +14,9 @@ The frame version stays `1`. Every new feature is negotiated with a capability t
 - Rejection reasons are standardized (`unsupported-version`, `node-id-required`, `invalid-credentials`, `unknown-node`, `node-disabled`, `certificate-mismatch`, `invalid-capability`, `leased-by-other-master`).
 - TLS 1.3 with mutual TLS on the ESP32 node.
 
+- Fixes from the [2.0 security review](security-review-2.0.md): the 1.x compression container is decoded with its size checked before allocation, frames are limited to 64 KiB before `Hello`, TLS handshakes count against the pre-authentication limits, tag ownership binds TagIds, write acks are bound to the target node, subscriptions are authorized (`ReadableTags`), slow subscribers no longer make the master buffer without limit, certificate pinning and the client authentication EKU are enforced, and registry changes apply to live sessions.
+- The master now loads `CertificatePath` and `ClientCertificateAuthorityPath` itself (in 1.x only the node did).
+
 ### Liveness
 
 - Dead-node detection (section 6.6): the master marks a node offline after a configurable number of missed heartbeats and reports the reason (`HeartbeatTimeout`, `Goodbye`, `Replaced`, `ConnectionLost`, `ProtocolError`, `ServerStopping`).

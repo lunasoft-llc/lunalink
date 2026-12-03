@@ -328,13 +328,14 @@ With `AuthMode = PerNode` the master checks each node's token against a registry
       "nodeId": "line-1-edge",
       "tokenHashes": [ "<hex sha-256 of the token>" ],
       "ownedTags": [ "Line1/" ],
-      "writableTags": [ "Line1/Setpoints/" ]
+      "writableTags": [ "Line1/Setpoints/" ],
+      "readableTags": [ "node:line-2-edge" ]
     }
   ]
 }
 ```
 
-`LunaLinkNodeRegistry.HashToken(token)` computes a digest. The file is reloaded when it changes. Applications that keep nodes in their own database implement `ILunaLinkNodeRegistry` instead. Owned and writable tags are GUIDs or name prefixes ending in `/` or `*`; values for other tags are logged or rejected (`UnauthorizedTagMode`), and writes to tags that are not writable fail without reaching the node.
+`LunaLinkNodeRegistry.HashToken(token)` computes a digest. The file is reloaded when it changes. Applications that keep nodes in their own database implement `ILunaLinkNodeRegistry` instead. Owned and writable tags are GUIDs or name prefixes ending in `/` or `*`; values for other tags are logged or rejected (`UnauthorizedTagMode`), and writes to tags that are not writable fail without reaching the node. A tag owned by name is bound to the TagId it is first published with, so another node cannot reuse that TagId. `readableTags` lists what a node may subscribe to besides its own tags.
 
 ## Observability and failover
 

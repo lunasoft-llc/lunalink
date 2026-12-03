@@ -22,6 +22,11 @@ public sealed record LunaLinkNodeEntry
     public IReadOnlyList<string> OwnedTags { get; init; } = [];
     /// <summary>Tags the master may write. Same syntax. Empty: none.</summary>
     public IReadOnlyList<string> WritableTags { get; init; } = [];
+    /// <summary>
+    /// Tags of other nodes this node may subscribe to: GUIDs, <c>node:&lt;NodeId&gt;</c> for every tag bound to that
+    /// node, or <c>*</c>. A node can always subscribe to its own tags. Empty: only its own.
+    /// </summary>
+    public IReadOnlyList<string> ReadableTags { get; init; } = [];
 }
 
 /// <summary>Source of node credentials and permissions for <see cref="LunaLinkAuthMode.PerNode"/> and <see cref="LunaLinkAuthMode.Certificate"/>.</summary>
@@ -29,6 +34,12 @@ public interface ILunaLinkNodeRegistry
 {
     /// <summary>The entry for <paramref name="nodeId"/>, or null if the node is unknown.</summary>
     ValueTask<LunaLinkNodeEntry?> FindAsync(string nodeId, CancellationToken ct);
+
+    /// <summary>
+    /// The node whose <c>OwnedTags</c> lists <paramref name="tagId"/> as a GUID, if any. Used so that a node owning
+    /// tags by name cannot claim a TagId that is explicitly assigned to another node. The default returns null.
+    /// </summary>
+    ValueTask<string?> FindExplicitOwnerAsync(Guid tagId, CancellationToken ct) => ValueTask.FromResult<string?>(null);
 }
 
 /// <summary>Helpers for registry entries.</summary>
@@ -92,6 +103,9 @@ public static class LunaLinkNodeRegistry
                string.Equals(certificate.Thumbprint, t, StringComparison.OrdinalIgnoreCase);
     }
 
+    internal static string? ExplicitOwner(IEnumerable<LunaLinkNodeEntry> entries, Guid tagId) =>
+        entries.FirstOrDefault(e => e.OwnedTags.Any(p => Guid.TryParse(p, out var g) && g == tagId))?.NodeId;
+
     /// <summary>True if <paramref name="patterns"/> covers the tag (GUID or name prefix). Empty list returns <paramref name="whenEmpty"/>.</summary>
     public static bool Covers(IReadOnlyList<string> patterns, Guid tagId, string? tagName, bool whenEmpty)
     {
@@ -134,6 +148,9 @@ public sealed class LunaLinkInMemoryNodeRegistry : ILunaLinkNodeRegistry
 
     public ValueTask<LunaLinkNodeEntry?> FindAsync(string nodeId, CancellationToken ct) =>
         ValueTask.FromResult(_entries.TryGetValue(nodeId, out var e) ? e : null);
+
+    public ValueTask<string?> FindExplicitOwnerAsync(Guid tagId, CancellationToken ct) =>
+        ValueTask.FromResult(LunaLinkNodeRegistry.ExplicitOwner(_entries.Values, tagId));
 }
 
 /// <summary>
@@ -162,6 +179,12 @@ public sealed class LunaLinkFileNodeRegistry : ILunaLinkNodeRegistry
     {
         Reload();
         lock (_gate) return ValueTask.FromResult(_entries.TryGetValue(nodeId, out var e) ? e : null);
+    }
+
+    public ValueTask<string?> FindExplicitOwnerAsync(Guid tagId, CancellationToken ct)
+    {
+        Reload();
+        lock (_gate) return ValueTask.FromResult(LunaLinkNodeRegistry.ExplicitOwner(_entries.Values, tagId));
     }
 
     /// <summary>Writes a registry file. Used by tools and tests.</summary>

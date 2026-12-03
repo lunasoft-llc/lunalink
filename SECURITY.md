@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes go into the latest minor release on [NuGet](https://www.nuget.org/packages/LunaLink). Upgrade to the newest 1.2.x before reporting a problem.
+Security fixes go into the latest minor release on [NuGet](https://www.nuget.org/packages/LunaLink). Upgrade to the newest 2.0.x before reporting a problem.
 
 ## Reporting a vulnerability
 
@@ -14,4 +14,8 @@ Never attach authentication tokens, certificate passwords, private certificates 
 
 ## Scope
 
-LunaLink authenticates nodes with a shared token. Without TLS that token and all traffic travel in plain text, so production deployments should enable TLS (see the README). Reports about plain-text deployments are welcome when they show a weakness beyond that documented trade-off.
+LunaLink authenticates nodes with a shared token, per-node tokens or client certificates bound to the NodeId (see section 11 of the [specification](docs/PROTOCOL.md)). Without TLS, tokens and all traffic travel in plain text, so production deployments should enable TLS and per-node credentials. Reports about plain-text or shared-token deployments are welcome when they show a weakness beyond those documented trade-offs.
+
+## Reviews
+
+- [Security review of LunaLink 2.0](docs/security-review-2.0.md) (2026-12-03): an internal review of the protocol, the .NET library and the C node, with every finding and its status. An independent external review is planned and will be linked here.

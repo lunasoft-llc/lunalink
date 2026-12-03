@@ -395,6 +395,8 @@ So that unauthenticated peers cannot exhaust the master, the reference master ap
 | Unauthenticated connections in total | 512 | The oldest unauthenticated connection overall is closed |
 | Failed `Hello` attempts per remote IP | 5 within 60 s | The IP is locked out for 2 s, doubling on each further failure up to 300 s. A connection from a locked-out IP gets `Error` code `6` (`rate-limited`) and is closed. On a TLS listener the lockout is applied before the TLS handshake, so the connection is closed without `Error`. |
 
+A connection counts as unauthenticated from the moment it is accepted, including while its TLS handshake runs. Until `Hello` succeeds the reference master also limits frames to 64 KiB, and a compressed payload may not expand beyond that. A frame that cannot be decoded before the session is established closes the connection with `Error` 5 and counts as a failed `Hello`. Limits per address apply to the IPv4 address, or to the /64 prefix of an IPv6 address.
+
 Every rejection is logged with its reason and remote address.
 
 ## 7. Messages
@@ -429,7 +431,7 @@ A receiver MUST ignore frames with an unknown MessageType.
 
 | Key | Field | Type | Default | Description |
 |---:|---|---|---|---|
-| 0 | NodeId | str | `""` | Stable node identity. MUST NOT be empty. |
+| 0 | NodeId | str | `""` | Stable node identity: 1 to 128 characters, no control characters. Otherwise the master rejects with `node-id-required`. |
 | 1 | NodeName | str | `""` | Human-readable name |
 | 2 | Version | str | `""` | Node software version, informative |
 | 3 | Capabilities | array of str | `[]` | Receive restrictions (`no-compression`, `max-payload=<n>`, section 6.4) and informative feature tokens. Reference node always sends `tag-delta`, `heartbeat`, `snapshot`, `write`, `history-sync-v1`. |
@@ -791,7 +793,7 @@ Rules:
 1. The master keeps a **node registry**. Each entry holds the NodeId, the SHA-256 digests of up to two active tokens (never the tokens themselves), an optional certificate thumbprint, an enabled flag and the node's tag permissions (section 11.2).
 2. Tokens MUST be compared in constant time. The reference master compares SHA-256 digests with a constant-time comparison.
 3. Two active tokens per node allow rotation without downtime: register the new token, reconfigure the node, then remove the old token. Both are valid in between.
-4. In `Certificate` mode, the client certificate MUST chain to a trusted CA and its subject CN, or a SAN URI of the form `urn:lunalink:node:<NodeId>`, MUST equal `Hello.NodeId`. If the registry entry has a thumbprint, it MUST match as well. In `PerNode` mode a registered thumbprint is checked too when the node presents a certificate.
+4. In `Certificate` mode, the client certificate MUST chain to a trusted CA and its subject CN, or a SAN URI of the form `urn:lunalink:node:<NodeId>`, MUST equal `Hello.NodeId`. If the registry entry has a thumbprint, it MUST match as well. The trusted CA is configured explicitly (the reference master refuses to start in `Certificate` mode without one), and the certificate MUST carry the client authentication extended key usage (`1.3.6.1.5.5.7.3.2`). In `PerNode` mode a registered thumbprint is mandatory: a node whose entry has a thumbprint MUST present that certificate, the token alone is not enough.
 5. A disabled entry is rejected with `node-disabled`, an unknown NodeId with `unknown-node`, a wrong token with `invalid-credentials`, a certificate that is not bound to the NodeId with `certificate-mismatch`. Failed attempts count towards the lockout in section 6.7.
 
 ### 11.2 Authorization
@@ -800,10 +802,13 @@ The registry entry also states which tags a node may publish and which of them t
 
 - `OwnedTags`: tag GUIDs, or tag path prefixes ending in `/` or `*`. Empty means the node may publish any tag.
 - `WritableTags`: the same syntax. Empty means no tag of this node is writable.
+- `ReadableTags`: tags of other nodes this node may subscribe to (`Subscribe`, section 7.11): GUIDs, `node:<NodeId>` for every tag bound to that node, or `*`. A node may always subscribe to its own tags. Subscriptions to other tags are ignored. A master without a registry entry for the node applies no read restriction.
+
+A GUID pattern authorizes exactly that TagId. A name pattern authorizes the tag name only, so the master binds the TagId to the node: the first node that publishes a TagId under one of its own names owns it, and a TagId that is bound to another node, or listed as a GUID in another node's `OwnedTags`, is unauthorized even when the name matches. The reference master stores these bindings in its inbox so they survive a restart. A write matched by a name pattern is refused when its TagId is bound to another node. The `SourceTagId` of an event (section 8.7) is checked like a value.
 
 The master checks every value in `TagDelta` and `HistoryBatch` against `OwnedTags`. In `Reject` mode it drops the whole batch, sends `TagDeltaAck` with `Accepted = false` and `Error = "unauthorized-tag"`, and closes the session with `Error` code 9. In `Log` mode it drops only the unauthorized values and processes the rest. `Off` disables the check. Every violation is reported to the application (reference: `OnUnauthorizedTagAsync`).
 
-The master refuses a write to a tag that is not in `WritableTags` with status `Failed`, without sending anything to the node.
+The master refuses a write to a tag that is not in `WritableTags` with status `Failed`, without sending anything to the node. A `TagWriteAck` is accepted only from the node the command was sent to and, when it carries a `CommandId`, only with the command's `CommandId`.
 
 ## 12. Limits and timeouts
 
@@ -840,7 +845,8 @@ The master refuses a write to a tag that is not in `WritableTags` with status `F
 | Unknown `MessageType` | Ignore the frame. |
 | Unsupported `Version` in `Hello` | Reject with `HelloAck { Accepted = false, RejectReason = "unsupported-version", SupportedVersions = [1] }` and close. |
 | Unsupported `Version` in any other frame | Send `Error` 4, close the connection. |
-| Payload fails to decompress or decode | Ignore the message. The reference master logs the error and keeps the connection. |
+| Payload fails to decompress or decode | After the session is established: ignore the message; the reference master logs the error and keeps the connection. Before it: send `Error` 5 and close; the master counts it as a failed `Hello` (section 6.7). |
+| Compressed payload that would expand beyond the receiver's limit | Treat as a decode failure without decompressing. Before the session is established the reference master accepts at most 64 KiB, compressed or not. |
 | Frame received before the session is established | Send `Error` 3, close the connection (section 6.2). |
 
 Because every reliable exchange is confirmed by an application-level ack, ignoring a frame never causes data loss: the sender times out and retries.

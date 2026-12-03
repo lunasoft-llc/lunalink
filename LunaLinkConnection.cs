@@ -8,6 +8,7 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using MessagePack;
 using Microsoft.Extensions.Logging;
 
 namespace LunaLink;
@@ -46,7 +47,16 @@ public sealed class LunaLinkConnection : IAsyncDisposable
     public bool ReceiveNoCrc { get; set; }
 
     /// <summary>Largest payload this side accepts; larger frames close the connection.</summary>
-    public int MaxReceivePayloadBytes { get; init; } = LunaLinkFrame.MaxPayloadSize;
+    public int MaxReceivePayloadBytes { get; set; } = LunaLinkFrame.MaxPayloadSize;
+
+    /// <summary>Largest size a compressed payload may expand to; checked before allocating.</summary>
+    public int MaxDecodedBytes { get; set; } = LunaLinkFrame.MaxPayloadSize;
+
+    /// <summary>
+    /// Refuse frames with the <c>Compressed</c> flag. The master sets this until <c>Hello</c> succeeds:
+    /// nothing a peer may send before that is ever compressed (spec section 4.2.1).
+    /// </summary>
+    public bool RejectCompressed { get; set; }
 
     /// <summary>True if the stream is protected by TLS.</summary>
     public bool IsTls { get; init; }
@@ -75,7 +85,7 @@ public sealed class LunaLinkConnection : IAsyncDisposable
         _logger = logger;
         RemoteEndpoint = remoteEndpoint;
         _sendQueue = Channel.CreateBounded<(LunaLinkFrame, TaskCompletionSource?)>(
-            new BoundedChannelOptions(512) { FullMode = BoundedChannelFullMode.Wait });
+            new BoundedChannelOptions(SendQueueCapacity) { FullMode = BoundedChannelFullMode.Wait });
     }
 
     private Task? _writerTask;
@@ -165,6 +175,24 @@ public sealed class LunaLinkConnection : IAsyncDisposable
     }
 
     // Send a frame; if RequiresAck, awaits acknowledgment (max 3s)
+    /// <summary>
+    /// Queues a frame only if the send queue has room, for data that may be dropped (forwarded values):
+    /// a peer that stops reading must not make the master buffer without limit.
+    /// </summary>
+    public bool TrySend(LunaLinkFrame frame)
+    {
+        if (!IsAlive || frame.RequiresAck) return false;
+        var peer = PeerCapabilities;
+        if (frame.Payload.Length > peer.MaxPayloadBytes || (frame.IsCompressed && !peer.AllowCompression)) return false;
+        if (_sendQueue.Reader.Count >= SendQueueCapacity / 2) return false; // keep room for acks and control frames
+        return _sendQueue.Writer.TryWrite((frame, null));
+    }
+
+    private const int SendQueueCapacity = 512;
+
+    /// <summary>A write that does not complete within this time closes the connection (slow or stalled reader).</summary>
+    public TimeSpan WriteTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
     public async Task SendAsync(LunaLinkFrame frame, CancellationToken ct = default)
     {
         if (!IsAlive) throw new InvalidOperationException("Connection is closed.");
@@ -207,7 +235,7 @@ public sealed class LunaLinkConnection : IAsyncDisposable
 
     /// <summary>Decodes a received frame with the container negotiated for this connection.</summary>
     public T Decode<T>(LunaLinkFrame frame) =>
-        LunaLinkSerializer.Deserialize<T>(frame.Payload, frame.Flags, ReceiveLz4Block);
+        LunaLinkSerializer.Deserialize<T>(frame.Payload, frame.Flags, ReceiveLz4Block, MaxDecodedBytes);
 
     public LunaLinkFrame BuildFrame(LunaLinkMessageType type, byte[] payload,
         LunaLinkFlags flags = LunaLinkFlags.None)
@@ -250,23 +278,23 @@ public sealed class LunaLinkConnection : IAsyncDisposable
                     break;
                 }
 
-                // Read payload + CRC
-                var payloadAndCrc = new byte[payloadLen + 2];
-                await ReadExactAsync(_stream, payloadAndCrc, ct);
+                // Read payload + CRC straight behind the header, so the CRC is checked without another copy.
+                var fullFrame = new byte[LunaLinkFrame.HeaderSize + payloadLen + 2];
+                Array.Copy(headerBuf, fullFrame, LunaLinkFrame.HeaderSize);
+                await ReadExactAsync(_stream, fullFrame.AsMemory(LunaLinkFrame.HeaderSize), ct);
                 Interlocked.Exchange(ref _lastReceivedTicks, DateTime.UtcNow.Ticks);
 
-                if (!ReceiveNoCrc)
+                if (!ReceiveNoCrc && !LunaLinkFrame.ValidateCrc(fullFrame, (int)payloadLen))
                 {
-                    // Validate CRC over header[0..14] + payload
-                    var fullFrame = new byte[15 + payloadLen + 2];
-                    Array.Copy(headerBuf, fullFrame, 15);
-                    Array.Copy(payloadAndCrc, 0, fullFrame, 15, payloadLen + 2);
+                    _logger.LogWarning("LunaLink [{Remote}]: CRC mismatch. Skipping frame.", RemoteEndpoint);
+                    continue;
+                }
 
-                    if (!LunaLinkFrame.ValidateCrc(fullFrame, (int)payloadLen))
-                    {
-                        _logger.LogWarning("LunaLink [{Remote}]: CRC mismatch. Skipping frame.", RemoteEndpoint);
-                        continue;
-                    }
+                if (RejectCompressed && (flags & LunaLinkFlags.Compressed) != 0)
+                {
+                    _logger.LogWarning("LunaLink [{Remote}]: Compressed frame before the session was established. Disconnecting.", RemoteEndpoint);
+                    await CloseFromReaderAsync(LunaLinkErrorCode.DecodeFailed, "Compressed frames are not allowed before Hello.");
+                    break;
                 }
 
                 // Unsupported version: a Hello goes up so the master can answer with SupportedVersions;
@@ -278,13 +306,21 @@ public sealed class LunaLinkConnection : IAsyncDisposable
                     break;
                 }
 
-                var payload = payloadAndCrc[..(int)payloadLen];
+                var payload = fullFrame[LunaLinkFrame.HeaderSize..(LunaLinkFrame.HeaderSize + (int)payloadLen)];
                 var frame = LunaLinkFrame.FromBuffer(headerBuf, payload);
 
                 // Handle ACK internally
                 if (msgType == LunaLinkMessageType.Ack)
                 {
-                    var ack = Decode<AckMessage>(frame);
+                    // An Ack is tiny and never compressed; anything else is ignored rather than decoded.
+                    if ((flags & LunaLinkFlags.Compressed) != 0) continue;
+                    AckMessage ack;
+                    try { ack = Decode<AckMessage>(frame); }
+                    catch (Exception ex) when (ex is MessagePackSerializationException or InvalidDataException)
+                    {
+                        _logger.LogWarning("LunaLink [{Remote}]: Undecodable Ack ignored.", RemoteEndpoint);
+                        continue;
+                    }
                     if (_pendingAcks.TryRemove(ack.AckedSeq, out var tcs))
                         tcs.TrySetResult();
                     continue;
@@ -346,7 +382,18 @@ public sealed class LunaLinkConnection : IAsyncDisposable
                 var writeCrc = !PeerCapabilities.NoCrc ||
                                frame.MessageType is LunaLinkMessageType.Hello or LunaLinkMessageType.HelloAck;
                 frame.WriteTo(buf, writeCrc);
-                await _stream.WriteAsync(buf, ct);
+                using (var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    writeTimeout.CancelAfter(WriteTimeout);
+                    try { await _stream.WriteAsync(buf, writeTimeout.Token); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        _logger.LogWarning("LunaLink [{Remote}]: Peer did not read for {Seconds:F0}s. Disconnecting.", RemoteEndpoint, WriteTimeout.TotalSeconds);
+                        SetCloseReason(LunaLinkDisconnectReason.HeartbeatTimeout);
+                        MarkDisconnected();
+                        break;
+                    }
+                }
             }
         }
         catch (OperationCanceledException) { }
@@ -375,12 +422,15 @@ public sealed class LunaLinkConnection : IAsyncDisposable
                 tcs.TrySetException(new IOException($"LunaLink [{RemoteEndpoint}]: Connection closed before ACK was received."));
     }
 
-    private static async Task ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)
+    private static Task ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct) =>
+        ReadExactAsync(stream, buffer.AsMemory(), ct);
+
+    private static async Task ReadExactAsync(Stream stream, Memory<byte> buffer, CancellationToken ct)
     {
         int read = 0;
         while (read < buffer.Length)
         {
-            int n = await stream.ReadAsync(buffer.AsMemory(read), ct);
+            int n = await stream.ReadAsync(buffer[read..], ct);
             if (n == 0) throw new EndOfStreamException("Connection closed by remote.");
             read += n;
         }

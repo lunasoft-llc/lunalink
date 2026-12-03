@@ -64,8 +64,27 @@ public sealed class LunaLinkServer : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // Certificates configured by path (appsettings) are loaded here; objects set in code win.
+        if ((_options.Certificate == null && !string.IsNullOrEmpty(_options.CertificatePath)) ||
+            (_options.ClientCertificateAuthority == null && !string.IsNullOrEmpty(_options.ClientCertificateAuthorityPath)))
+        {
+            var certificate = _options.Certificate;
+            var authority = _options.ClientCertificateAuthority;
+            _options.LoadCertificates();
+            _options.Certificate = certificate ?? _options.Certificate;
+            _options.ClientCertificateAuthority = authority ?? _options.ClientCertificateAuthority;
+        }
         if (_options.AuthMode != LunaLinkAuthMode.Shared && _registry == null && _options.AuthMode == LunaLinkAuthMode.PerNode)
             throw new InvalidOperationException("LunaLink AuthMode PerNode requires a node registry (NodeRegistryPath or an ILunaLinkNodeRegistry).");
+        if (_options.AuthMode == LunaLinkAuthMode.Certificate && _options.ClientCertificateAuthority == null)
+            throw new InvalidOperationException(
+                "LunaLink AuthMode Certificate requires ClientCertificateAuthorityPath: trusting every publicly issued certificate would let anyone name a node.");
+        if (_options.AuthMode == LunaLinkAuthMode.Certificate && !_options.UseTls)
+            throw new InvalidOperationException("LunaLink AuthMode Certificate requires UseTls.");
+        if (_options.AuthMode == LunaLinkAuthMode.Shared && string.IsNullOrEmpty(_options.AuthToken))
+            _logger.LogError("LunaLink: No AuthToken is set, so this master accepts every node under any NodeId. Set AuthToken or use AuthMode PerNode.");
+        if (!_options.UseTls)
+            _logger.LogWarning("LunaLink: TLS is off. Tokens and data travel in plain text; enable UseTls outside trusted networks.");
 
         await _inbox.InitializeAsync(stoppingToken);
         _listener = new TcpListener(IPAddress.Any, _options.Port);
@@ -194,6 +213,14 @@ public sealed class LunaLinkServer : BackgroundService
                 return;
             }
 
+            // Spec section 6.7: the socket counts against the pre-authentication limits from the moment it is
+            // accepted, so peers stalling in the TLS handshake are limited too. The oldest make room.
+            EvictAll(_guard.Admit(ip, tcpClient, () =>
+            {
+                tcpClient.Dispose();
+                return Task.CompletedTask;
+            }));
+
             Stream stream = tcpClient.GetStream();
             X509Certificate2? remoteCert = null;
 
@@ -218,18 +245,25 @@ public sealed class LunaLinkServer : BackgroundService
                 stream = sslStream;
             }
 
-            conn = new LunaLinkConnection(stream, remote, _logger) { IsTls = _options.UseTls, RemoteCertificate = remoteCert };
+            conn = new LunaLinkConnection(stream, remote, _logger)
+            {
+                IsTls = _options.UseTls,
+                RemoteCertificate = remoteCert,
+                // Until Hello succeeds only small, uncompressed frames are accepted (spec section 6.7).
+                MaxReceivePayloadBytes = PreAuthMaxPayloadBytes,
+                MaxDecodedBytes = PreAuthMaxPayloadBytes
+            };
             var connection = conn;
             connection.FrameReceived += frame => OnFrameReceived(connection, frame, ct);
             connection.Disconnected += () => OnConnectionClosed(connection);
 
-            // Spec section 6.7: the oldest unauthenticated connections make room for new ones.
-            foreach (var evicted in _guard.Admit(ip, connection))
-            {
-                _logger.LogWarning("LunaLink [{Remote}]: Closing unauthenticated connection to make room (pre-authentication limit).",
-                    evicted.RemoteEndpoint);
-                _ = evicted.SendErrorAndCloseAsync(LunaLinkErrorCode.RateLimited, "Too many unauthenticated connections.");
-            }
+            if (!_guard.Rekey(tcpClient, connection, () =>
+                {
+                    _logger.LogWarning("LunaLink [{Remote}]: Closing unauthenticated connection to make room (pre-authentication limit).",
+                        connection.RemoteEndpoint);
+                    return connection.SendErrorAndCloseAsync(LunaLinkErrorCode.RateLimited, "Too many unauthenticated connections.");
+                }))
+                return; // evicted while its TLS handshake ran
             connection.Start();
 
             // A peer that never completes Hello is dropped instead of holding the socket forever.
@@ -251,6 +285,7 @@ public sealed class LunaLinkServer : BackgroundService
         }
         finally
         {
+            _guard.Release(tcpClient);
             if (conn != null)
             {
                 _guard.Release(conn);
@@ -258,6 +293,36 @@ public sealed class LunaLinkServer : BackgroundService
             }
             tcpClient.Dispose();
             Interlocked.Decrement(ref _activeConnections);
+        }
+    }
+
+    /// <summary>Most tags one node may subscribe to.</summary>
+    internal const int MaxSubscriptions = 10_000;
+
+    private bool MayRead(string nodeId, LunaLinkNodeEntry entry, Guid tagId)
+    {
+        var owner = _nodeTracker.GetTagOwner(tagId);
+        if (owner == nodeId) return true;
+        if (entry.OwnedTags.Any(p => Guid.TryParse(p, out var g) && g == tagId)) return true;
+        foreach (var pattern in entry.ReadableTags)
+        {
+            if (pattern == "*") return true;
+            if (Guid.TryParse(pattern, out var g) && g == tagId) return true;
+            if (owner != null && pattern.StartsWith("node:", StringComparison.Ordinal) &&
+                string.Equals(pattern[5..], owner, StringComparison.Ordinal)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Largest frame payload accepted before Hello succeeds. A Hello is far smaller.</summary>
+    internal const int PreAuthMaxPayloadBytes = 64 * 1024;
+
+    private void EvictAll(List<(object Key, Func<Task> Evict)> evictions)
+    {
+        foreach (var (_, evict) in evictions)
+        {
+            try { _ = evict(); }
+            catch (Exception ex) { _logger.LogDebug(ex, "LunaLink: evicting an unauthenticated connection failed."); }
         }
     }
 
@@ -312,7 +377,7 @@ public sealed class LunaLinkServer : BackgroundService
                     var writeAck = conn.Decode<TagWriteAckMessage>(frame);
                     _logger.LogDebug("LunaLink: Write ack seq={Seq} success={Ok} error={Err}",
                         writeAck.SeqRef, writeAck.Success, writeAck.ErrorMessage);
-                    _nodeTracker.ResolveWriteAck(writeAck);
+                    _nodeTracker.ResolveWriteAck(conn.NodeId!, writeAck);
                     break;
 
                 case LunaLinkMessageType.BrowseResp:
@@ -340,6 +405,15 @@ public sealed class LunaLinkServer : BackgroundService
                     break;
             }
         }
+        catch (Exception ex) when (conn.NodeId == null && ex is MessagePack.MessagePackSerializationException or InvalidDataException)
+        {
+            // Before the session exists an undecodable frame is not retried by a well-behaved node:
+            // close, and count it like a failed Hello (spec section 13).
+            _logger.LogWarning("LunaLink [{Remote}]: Undecodable {Type} before Hello ({Message}). Disconnecting.",
+                conn.RemoteEndpoint, frame.MessageType, ex.Message);
+            _guard.RecordFailure(LunaLinkPreAuthGuard.IpOf(conn.RemoteEndpoint));
+            await conn.SendErrorAndCloseAsync(LunaLinkErrorCode.DecodeFailed, "Frame could not be decoded.");
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "LunaLink [{Remote}]: Error processing {Type}", conn.RemoteEndpoint, frame.MessageType);
@@ -350,9 +424,30 @@ public sealed class LunaLinkServer : BackgroundService
     {
         if (conn.NodeId == null) return;
         var sub = conn.Decode<SubscribeMessage>(frame);
-        var tagGuids = sub.TagIds.Select(LunaLinkSerializer.BytesToGuid);
+        var tagGuids = sub.TagIds.Where(t => t is { Length: 16 }).Select(LunaLinkSerializer.BytesToGuid).Distinct().ToList();
+        if (tagGuids.Count > MaxSubscriptions)
+        {
+            _logger.LogWarning("LunaLink: Node '{NodeId}' subscribed to {Count} tags; only the first {Max} are kept.", conn.NodeId, tagGuids.Count, MaxSubscriptions);
+            tagGuids = tagGuids.Take(MaxSubscriptions).ToList();
+        }
+        // Spec section 11.2: with a registry entry a node reads only its own tags and those in ReadableTags.
+        var entry = _nodeTracker.GetNode(conn.NodeId)?.Entry;
+        if (entry != null)
+        {
+            var denied = tagGuids.Where(id => !MayRead(conn.NodeId, entry, id)).ToList();
+            if (denied.Count > 0)
+            {
+                _logger.LogWarning("LunaLink: Node '{NodeId}' may not read {Count} of the tags it subscribed to; they are ignored.", conn.NodeId, denied.Count);
+                tagGuids = tagGuids.Except(denied).ToList();
+            }
+        }
         _nodeTracker.RegisterSubscriptions(conn.NodeId, tagGuids);
     }
+
+    // Spec section 7.1: NodeId is 1 to 128 characters without control characters, so it is safe in logs,
+    // file names and database keys.
+    internal static bool IsValidNodeId(string nodeId) =>
+        nodeId.Length is >= 1 and <= 128 && !nodeId.Any(char.IsControl);
 
     private async Task HandleHello(LunaLinkConnection conn, LunaLinkFrame frame, CancellationToken ct)
     {
@@ -371,6 +466,11 @@ public sealed class LunaLinkServer : BackgroundService
         if (string.IsNullOrWhiteSpace(hello.NodeId))
         {
             await RejectAsync(conn, "node-id-required", "Node identity is required.", hello, ct);
+            return;
+        }
+        if (!IsValidNodeId(hello.NodeId))
+        {
+            await RejectAsync(conn, "node-id-required", "NodeId must be 1 to 128 printable characters.", hello, ct);
             return;
         }
 
@@ -400,6 +500,8 @@ public sealed class LunaLinkServer : BackgroundService
 
         _guard.RecordSuccess(ip);
         _guard.Release(conn);
+        conn.MaxReceivePayloadBytes = LunaLinkFrame.MaxPayloadSize;
+        conn.MaxDecodedBytes = LunaLinkFrame.MaxPayloadSize;
         _logger.LogInformation("LunaLink: Node '{Name}' ({NodeId}) connected from {Remote}", hello.NodeName, hello.NodeId, conn.RemoteEndpoint);
 
         // Apply the node's limits before it is registered, so nothing (e.g. a broadcast) can
@@ -440,6 +542,34 @@ public sealed class LunaLinkServer : BackgroundService
         conn.ReceiveNoCrc = negotiated.NoCrc;
     }
 
+    /// <summary>
+    /// Spec section 11.2. A GUID pattern authorizes exactly that TagId. A name pattern authorizes the name only:
+    /// the TagId sent with it is bound to the first node that publishes it under an owned name, and a TagId
+    /// already bound to another node is refused, so a node cannot pair another node's TagId with its own name.
+    /// </summary>
+    private async Task<bool> OwnsTagAsync(string nodeId, LunaLinkNodeEntry entry, Guid tagId, string? tagName, CancellationToken ct)
+    {
+        if (entry.OwnedTags.Count == 0) return true;
+        if (entry.OwnedTags.Any(p => Guid.TryParse(p, out var g) && g == tagId))
+        {
+            _nodeTracker.RecordTagOwner(tagId, nodeId);
+            return true;
+        }
+        if (tagName == null || !LunaLinkNodeRegistry.Covers(entry.OwnedTags.Where(p => !Guid.TryParse(p, out _)).ToList(), tagId, tagName, whenEmpty: false))
+            return false;
+
+        var known = _nodeTracker.GetTagOwner(tagId);
+        if (known != null) return known == nodeId;
+        if (_registry != null && await _registry.FindExplicitOwnerAsync(tagId, ct) is { } explicitOwner)
+        {
+            _nodeTracker.RecordTagOwner(tagId, explicitOwner);
+            return explicitOwner == nodeId;
+        }
+        var owner = _inbox is ILunaLinkTagOwnerStore store ? await store.ClaimTagAsync(tagId, nodeId, ct) : nodeId;
+        _nodeTracker.RecordTagOwner(tagId, owner);
+        return owner == nodeId;
+    }
+
     private async Task<(string? Code, string? Text, LunaLinkNodeEntry? Entry)> AuthenticateAsync(
         LunaLinkConnection conn, HelloMessage hello, CancellationToken ct)
     {
@@ -457,9 +587,11 @@ public sealed class LunaLinkServer : BackgroundService
                 if (!entry.Enabled) return ("node-disabled", "Node is disabled.", null);
                 if (!LunaLinkNodeRegistry.TokenMatches(entry, hello.AuthToken))
                     return ("invalid-credentials", "Invalid authentication token.", null);
-                if (entry.CertificateThumbprint != null && conn.RemoteCertificate != null &&
-                    !LunaLinkNodeRegistry.ThumbprintMatches(conn.RemoteCertificate, entry.CertificateThumbprint))
-                    return ("certificate-mismatch", "Client certificate does not match the registered thumbprint.", null);
+                // A pinned certificate is required, not optional: a token alone must not bypass the pin.
+                if (entry.CertificateThumbprint != null &&
+                    (conn.RemoteCertificate == null ||
+                     !LunaLinkNodeRegistry.ThumbprintMatches(conn.RemoteCertificate, entry.CertificateThumbprint)))
+                    return ("certificate-mismatch", "This node must present its registered client certificate.", null);
                 return (null, null, entry);
             }
 
@@ -527,9 +659,28 @@ public sealed class LunaLinkServer : BackgroundService
         var deltas = msg.Deltas;
         if (node?.Entry is { OwnedTags.Count: > 0 } entry && _options.UnauthorizedTagMode != LunaLinkUnauthorizedTagMode.Off)
         {
-            var unauthorized = deltas.Where(d => !LunaLinkNodeRegistry.Covers(entry.OwnedTags,
-                LunaLinkSerializer.BytesToGuid(d.TagId), d.TagName, whenEmpty: true)).ToList();
-            if (unauthorized.Count > 0)
+            var unauthorized = new List<TagDeltaItem>();
+            foreach (var d in deltas)
+                if (!await OwnsTagAsync(nodeId, entry, LunaLinkSerializer.BytesToGuid(d.TagId), d.TagName, ct))
+                    unauthorized.Add(d);
+            // Events may name a source tag; it must be one of the node's own tags too.
+            var badEvents = new List<EventItem>();
+            foreach (var ev in msg.Events ?? [])
+                if (ev.SourceTagId is { Length: 16 } src && !await OwnsTagAsync(nodeId, entry, new Guid(src), null, ct))
+                    badEvents.Add(ev);
+            if (badEvents.Count > 0)
+            {
+                foreach (var ev in badEvents)
+                {
+                    var tagId = new Guid(ev.SourceTagId!);
+                    _logger.LogWarning("LunaLink: Node '{NodeId}' raised an event for tag {TagId} it does not own.", nodeId, tagId);
+                    try { await _callback.OnUnauthorizedTagAsync(nodeId, tagId, null, ct); }
+                    catch (Exception ex) { _logger.LogError(ex, "LunaLink: OnUnauthorizedTagAsync failed."); }
+                }
+                if (_options.UnauthorizedTagMode != LunaLinkUnauthorizedTagMode.Reject)
+                    msg.Events = msg.Events!.Where(e => !badEvents.Contains(e)).ToArray();
+            }
+            if (unauthorized.Count > 0 || (badEvents.Count > 0 && _options.UnauthorizedTagMode == LunaLinkUnauthorizedTagMode.Reject))
             {
                 foreach (var d in unauthorized)
                 {
@@ -542,7 +693,7 @@ public sealed class LunaLinkServer : BackgroundService
                 {
                     await SendDeltaAckAsync(conn, msg.NodeSequence, false, msg.NodeSequence, false, "unauthorized-tag", ct);
                     await conn.SendErrorAndCloseAsync(LunaLinkErrorCode.UnauthorizedTag,
-                        $"Batch {msg.NodeSequence} contains {unauthorized.Count} tags this node does not own.");
+                        $"Batch {msg.NodeSequence} contains {unauthorized.Count + badEvents.Count} tags this node does not own.");
                     return;
                 }
                 var drop = unauthorized.ToHashSet();
@@ -672,7 +823,10 @@ public sealed class LunaLinkServer : BackgroundService
             var items = msg.Samples.AsEnumerable();
             if (entry is { OwnedTags.Count: > 0 } && _options.UnauthorizedTagMode != LunaLinkUnauthorizedTagMode.Off)
             {
-                var bad = items.Where(s => !LunaLinkNodeRegistry.Covers(entry.OwnedTags, LunaLinkSerializer.BytesToGuid(s.TagId), s.TagName, true)).ToList();
+                var bad = new List<TagDeltaItem>();
+                foreach (var s in items)
+                    if (!await OwnsTagAsync(conn.NodeId, entry, LunaLinkSerializer.BytesToGuid(s.TagId), s.TagName, ct))
+                        bad.Add(s);
                 if (bad.Count > 0)
                 {
                     foreach (var s in bad)
@@ -721,6 +875,22 @@ public sealed class LunaLinkServer : BackgroundService
     {
         var hb = conn.Decode<HeartbeatMessage>(frame);
         var nodeId = conn.NodeId ?? "";
+
+        // Registry changes reach live sessions at the next heartbeat: a removed or disabled node is closed,
+        // and new permissions apply from now on.
+        if (_registry != null && _options.AuthMode != LunaLinkAuthMode.Shared)
+        {
+            var current = await _registry.FindAsync(nodeId, ct);
+            if (current is not { Enabled: true } ||
+                (_nodeTracker.GetNode(nodeId)?.Entry is { } previous && !previous.TokenHashes.Any(current.TokenHashes.Contains) &&
+                 _options.AuthMode == LunaLinkAuthMode.PerNode))
+            {
+                _logger.LogWarning("LunaLink: Node '{NodeId}' was disabled, removed or had its tokens replaced; closing its session.", nodeId);
+                await conn.SendErrorAndCloseAsync(LunaLinkErrorCode.NotAuthenticated, "Node credentials were revoked.");
+                return;
+            }
+            _nodeTracker.SetEntry(nodeId, conn, current);
+        }
         _nodeTracker.UpdateHeartbeat(nodeId, hb);
         await CheckClockSkewAsync(nodeId, hb, ct);
         await _callback.OnNodeHeartbeatAsync(nodeId, hb, ct);
@@ -860,6 +1030,8 @@ public sealed class LunaLinkServer : BackgroundService
             custom.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
             custom.ChainPolicy.CustomTrustStore.Add(ca);
             custom.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            // Only certificates issued for client authentication identify a node.
+            custom.ChainPolicy.ApplicationPolicy.Add(new System.Security.Cryptography.Oid("1.3.6.1.5.5.7.3.2"));
             var leaf = cert as X509Certificate2 ?? X509CertificateLoader.LoadCertificate(cert.GetRawCertData());
             return custom.Build(leaf);
         }

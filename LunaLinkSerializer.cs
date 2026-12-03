@@ -37,10 +37,17 @@ public static class LunaLinkSerializer
     public static T Deserialize<T>(byte[] payload, LunaLinkFlags flags) => Deserialize<T>(payload, flags, lz4Block: false);
 
     /// <summary>Decodes a payload; <paramref name="lz4Block"/> selects the portable container (spec section 4.2.1).</summary>
-    public static T Deserialize<T>(byte[] payload, LunaLinkFlags flags, bool lz4Block)
+    public static T Deserialize<T>(byte[] payload, LunaLinkFlags flags, bool lz4Block) =>
+        Deserialize<T>(payload, flags, lz4Block, LunaLinkFrame.MaxPayloadSize);
+
+    /// <summary>
+    /// Decodes a payload. A compressed payload may not expand beyond <paramref name="maxDecompressedBytes"/>;
+    /// the length is checked before anything is allocated.
+    /// </summary>
+    public static T Deserialize<T>(byte[] payload, LunaLinkFlags flags, bool lz4Block, int maxDecompressedBytes)
     {
         var raw = (flags & LunaLinkFlags.Compressed) != 0
-            ? (lz4Block ? DecodeLz4Block(payload) : LZ4Pickler.Unpickle(payload))
+            ? (lz4Block ? DecodeLz4Block(payload, maxDecompressedBytes) : DecodePickler(payload, maxDecompressedBytes))
             : payload;
         var message = MessagePackSerializer.Deserialize<T>(raw);
         Validate(message);
@@ -100,6 +107,42 @@ public static class LunaLinkSerializer
             if (item is null) throw new InvalidDataException($"{field} contains a nil element.");
     }
 
+    /// <summary>
+    /// Decodes the 1.x container (K4os <c>LZ4Pickler</c> version 0, spec section 4.2) without trusting its
+    /// length field: the uncompressed size is computed and checked against <paramref name="maxBytes"/> before
+    /// the buffer is allocated, so a forged Diff cannot make the receiver allocate gigabytes.
+    /// </summary>
+    public static byte[] DecodePickler(ReadOnlySpan<byte> payload, int maxBytes)
+    {
+        if (payload.Length < 1) throw new InvalidDataException("Compressed payload is empty.");
+        var header = payload[0];
+        if ((header & 0x3F) != 0) throw new InvalidDataException($"Unsupported compression container header 0x{header:x2}.");
+        var width = (header >> 6) switch { 0 => 0, 1 => 1, 2 => 2, _ => 4 };
+        if (payload.Length < 1 + width) throw new InvalidDataException("Compressed payload is truncated.");
+        long diff = width switch
+        {
+            0 => 0,
+            1 => payload[1],
+            2 => System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(payload[1..]),
+            _ => System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(payload[1..])
+        };
+        var data = payload[(1 + width)..];
+        var limit = Math.Min(maxBytes, LunaLinkFrame.MaxPayloadSize);
+        if (diff == 0)
+        {
+            if (data.Length > limit) throw new InvalidDataException("Payload exceeds the receive limit.");
+            return data.ToArray();
+        }
+        var length = data.Length + diff;
+        if (length > limit)
+            throw new InvalidDataException($"Compressed payload announces {length} bytes, above the limit of {limit}.");
+        var target = new byte[length];
+        var decoded = LZ4Codec.Decode(data, target);
+        if (decoded != length)
+            throw new InvalidDataException($"Compressed payload decoded to {decoded} bytes instead of {length}.");
+        return target;
+    }
+
     /// <summary>Encodes the portable container: ULEB128 uncompressed length followed by a raw LZ4 block.</summary>
     public static byte[] EncodeLz4Block(ReadOnlySpan<byte> raw)
     {
@@ -111,10 +154,13 @@ public static class LunaLinkSerializer
     }
 
     /// <summary>Decodes the portable container; throws if the block does not yield exactly the announced length.</summary>
-    public static byte[] DecodeLz4Block(ReadOnlySpan<byte> payload)
+    public static byte[] DecodeLz4Block(ReadOnlySpan<byte> payload) => DecodeLz4Block(payload, LunaLinkFrame.MaxPayloadSize);
+
+    /// <summary>Decodes the portable container, refusing an announced length above <paramref name="maxBytes"/>.</summary>
+    public static byte[] DecodeLz4Block(ReadOnlySpan<byte> payload, int maxBytes)
     {
         var length = ReadUleb128(payload, out var offset);
-        if (length < 1 || length > LunaLinkFrame.MaxPayloadSize)
+        if (length < 1 || length > Math.Min(maxBytes, LunaLinkFrame.MaxPayloadSize))
             throw new InvalidDataException($"lz4-block: invalid uncompressed length {length}.");
         var target = new byte[length];
         var decoded = LZ4Codec.Decode(payload[offset..], target);

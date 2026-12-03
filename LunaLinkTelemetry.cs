@@ -23,6 +23,7 @@ public static class LunaLinkTelemetry
     internal static readonly Counter<long> Disconnects = Meter.CreateCounter<long>("lunalink.master.disconnects", "{session}", "Node sessions ended, by reason.");
     internal static readonly Counter<long> HelloRejected = Meter.CreateCounter<long>("lunalink.master.hello_rejected", "{hello}", "Rejected Hello attempts, by reason.");
     internal static readonly Counter<long> WriteResults = Meter.CreateCounter<long>("lunalink.master.writes", "{write}", "Write commands by result status.");
+    internal static readonly Counter<long> ForwardDrops = Meter.CreateCounter<long>("lunalink.master.forward_drops", "{value}", "Forwarded values dropped because the subscriber was not reading.");
     internal static readonly Counter<long> Events = Meter.CreateCounter<long>("lunalink.master.events", "{event}", "Events delivered to the master application.");
 
     // Node

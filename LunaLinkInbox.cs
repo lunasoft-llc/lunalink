@@ -47,13 +47,23 @@ public interface ILunaLinkInboxStore
 /// values, the events and the new <c>last</c> sequence in one transaction. This makes delivery exactly once
 /// (spec section 8.3). <see cref="ILunaLinkServerCallback.ProcessBatchAsync"/> is not called for such batches.
 /// </summary>
+/// <summary>
+/// Optional: persists which node a TagId is bound to under name-based ownership (spec section 11.2), so the
+/// binding survives a master restart. The SQLite store implements it.
+/// </summary>
+public interface ILunaLinkTagOwnerStore
+{
+    /// <summary>Binds the tag to the node if it is unbound and returns the node it is bound to.</summary>
+    Task<string> ClaimTagAsync(Guid tagId, string nodeId, CancellationToken ct);
+}
+
 public interface ILunaLinkTransactionalInbox
 {
     Task ProcessAndCommitAsync(LunaLinkInboundBatch batch, CancellationToken ct);
 }
 
 /// <summary>Default inbox store: one SQLite file. Several masters may share the file for failover.</summary>
-public sealed class LunaLinkSqliteInboxStore : ILunaLinkInboxStore, IAsyncDisposable
+public sealed class LunaLinkSqliteInboxStore : ILunaLinkInboxStore, ILunaLinkTagOwnerStore, IAsyncDisposable
 {
     private readonly string _path;
     private readonly SemaphoreSlim _lock = new(1, 1);
@@ -91,6 +101,10 @@ public sealed class LunaLinkSqliteInboxStore : ILunaLinkInboxStore, IAsyncDispos
             CREATE TABLE IF NOT EXISTS seen_event (
                 event_id BLOB PRIMARY KEY,
                 seen_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tag_owner (
+                tag_id BLOB PRIMARY KEY,
+                node_id TEXT NOT NULL
             );
             """;
         await cmd.ExecuteNonQueryAsync(ct);
@@ -144,6 +158,23 @@ public sealed class LunaLinkSqliteInboxStore : ILunaLinkInboxStore, IAsyncDispos
                 if (await cmd.ExecuteScalarAsync(ct) == null) result.Add(id);
             }
             return result;
+        }
+        finally { _lock.Release(); }
+    }
+
+    public async Task<string> ClaimTagAsync(Guid tagId, string nodeId, CancellationToken ct)
+    {
+        await _lock.WaitAsync(ct);
+        try
+        {
+            await using var cmd = _db!.CreateCommand();
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO tag_owner(tag_id, node_id) VALUES(@t, @n);
+                SELECT node_id FROM tag_owner WHERE tag_id=@t;
+                """;
+            cmd.Parameters.AddWithValue("@t", tagId.ToByteArray());
+            cmd.Parameters.AddWithValue("@n", nodeId);
+            return (string)(await cmd.ExecuteScalarAsync(ct))!;
         }
         finally { _lock.Release(); }
     }

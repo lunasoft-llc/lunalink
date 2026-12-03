@@ -599,6 +599,14 @@ public sealed class LunaLinkClient : BackgroundService, ILunaLinkClient
 
     private async Task DispatchAsync(LunaLinkConnection connection, LunaLinkFrame frame, CancellationToken ct)
     {
+        // Until HelloAck accepted the session, only the handshake answer and errors are meaningful.
+        // In particular no write command is executed before the master is authenticated (TLS) and has accepted us.
+        if (!_registered && frame.MessageType is not (LunaLinkMessageType.HelloAck or LunaLinkMessageType.Error or LunaLinkMessageType.Pong))
+        {
+            _logger.LogWarning("LunaLink Client: Ignored {Type} received before the session was established.", frame.MessageType);
+            return;
+        }
+
         switch (frame.MessageType)
         {
             case LunaLinkMessageType.HelloAck:
