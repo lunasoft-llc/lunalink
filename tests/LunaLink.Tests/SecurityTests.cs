@@ -47,7 +47,7 @@ public sealed class SecurityTests
     public async Task PerNode_RejectsUnknownAndDisabledNodes(string nodeId, string token, string code)
     {
         var registry = new LunaLinkInMemoryNodeRegistry([Entry("node-a", "secret-a"), Entry("node-off", "secret-off") with { Enabled = false }]);
-        await using var master = await PerNodeMaster(registry);
+        await using var master = await PerNodeMaster(registry, o => o.DetailedRejectReasons = true);
         await using var node = await TestNode.ConnectAsync(master.Port);
 
         var ack = await node.HelloAsync(nodeId, token);

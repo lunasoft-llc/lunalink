@@ -393,7 +393,7 @@ public sealed class LunaLinkServer : BackgroundService
 
                 case LunaLinkMessageType.Error:
                     var error = conn.Decode<ErrorMessage>(frame);
-                    _logger.LogWarning("LunaLink [{Remote}]: Node reported error {Code}: {Message}", conn.RemoteEndpoint, error.Code, error.Message);
+                    _logger.LogWarning("LunaLink [{Remote}]: Node reported error {Code}: {Message}", conn.RemoteEndpoint, error.Code, LogText(error.Message));
                     break;
 
                 case LunaLinkMessageType.Ping:
@@ -502,7 +502,7 @@ public sealed class LunaLinkServer : BackgroundService
         _guard.Release(conn);
         conn.MaxReceivePayloadBytes = LunaLinkFrame.MaxPayloadSize;
         conn.MaxDecodedBytes = LunaLinkFrame.MaxPayloadSize;
-        _logger.LogInformation("LunaLink: Node '{Name}' ({NodeId}) connected from {Remote}", hello.NodeName, hello.NodeId, conn.RemoteEndpoint);
+        _logger.LogInformation("LunaLink: Node '{Name}' ({NodeId}) connected from {Remote}", LogText(hello.NodeName), LogText(hello.NodeId), conn.RemoteEndpoint);
 
         // Apply the node's limits before it is registered, so nothing (e.g. a broadcast) can
         // reach it in a form it cannot read.
@@ -623,7 +623,10 @@ public sealed class LunaLinkServer : BackgroundService
     {
         var reason = string.IsNullOrEmpty(text) ? code : $"{code}: {text}";
         _logger.LogWarning("LunaLink: Hello from node '{NodeId}' at {Remote} rejected: {Reason}",
-            hello?.NodeId ?? "?", conn.RemoteEndpoint, reason);
+            LogText(hello?.NodeId ?? "?"), conn.RemoteEndpoint, reason);
+        // Do not tell an unauthenticated peer whether a NodeId exists or is disabled (spec 11.1).
+        if (!_options.DetailedRejectReasons && code is "unknown-node" or "node-disabled" or "invalid-credentials")
+            reason = "invalid-credentials: Invalid credentials.";
         LunaLinkTelemetry.HelloRejected.Add(1, new KeyValuePair<string, object?>("reason", code));
         // Never compress the rejection: the node may not be able to decompress it.
         conn.PeerCapabilities = new LunaLinkPeerCapabilities(false, LunaLinkCapabilities.MinMaxPayloadBytes);
@@ -635,6 +638,20 @@ public sealed class LunaLinkServer : BackgroundService
         }), ct);
         // Deliver the rejection, then drop the peer so it cannot keep the socket open.
         await conn.CloseAsync(TimeSpan.FromSeconds(2));
+    }
+
+    /// <summary>
+    /// Makes node-supplied text safe to log: control characters (including line breaks, which could forge log lines)
+    /// become <c>?</c>, and the text is cut to 128 characters.
+    /// </summary>
+    internal static string LogText(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        var span = text.Length > 128 ? text.AsSpan(0, 128) : text.AsSpan();
+        var chars = new char[span.Length];
+        for (var i = 0; i < span.Length; i++)
+            chars[i] = char.IsControl(span[i]) || span[i] is '\u2028' or '\u2029' ? '?' : span[i];
+        return text.Length > 128 ? new string(chars) + "..." : new string(chars);
     }
 
     private static string? Truncate(string? text, int maxLength) =>
@@ -685,7 +702,7 @@ public sealed class LunaLinkServer : BackgroundService
                 foreach (var d in unauthorized)
                 {
                     var tagId = LunaLinkSerializer.BytesToGuid(d.TagId);
-                    _logger.LogWarning("LunaLink: Node '{NodeId}' published tag {TagId} ({TagName}) it does not own.", nodeId, tagId, d.TagName);
+                    _logger.LogWarning("LunaLink: Node '{NodeId}' published tag {TagId} ({TagName}) it does not own.", nodeId, tagId, LogText(d.TagName));
                     try { await _callback.OnUnauthorizedTagAsync(nodeId, tagId, d.TagName, ct); }
                     catch (Exception ex) { _logger.LogError(ex, "LunaLink: OnUnauthorizedTagAsync failed."); }
                 }
@@ -851,8 +868,8 @@ public sealed class LunaLinkServer : BackgroundService
         }
         catch (Exception ex)
         {
-            // Bounded so the ack always fits a node's negotiated payload limit.
-            ack.Error = Truncate(ex.Message, 200);
+            // The application's exception text stays in the master log; the node only learns that processing failed.
+            ack.Error = "processing-failed";
             _logger.LogError(ex, "LunaLink historian batch {BatchId} failed for node {NodeId}.", msg.BatchId, conn.NodeId);
         }
         await conn.SendAsync(conn.BuildMessageFrame(LunaLinkMessageType.HistoryBatchAck, ack), ct);

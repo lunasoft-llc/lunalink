@@ -343,6 +343,34 @@ public sealed class SecurityReviewTests
         await using var node2 = await TestNode.ConnectAsync(master.Port);
         (await node2.HelloAsync("bad\nid", "test-token")).RejectReason.Should().StartWith("node-id-required");
     }
+
+    // L6
+    [Theory]
+    [InlineData("node-x", "ta")]
+    [InlineData("node-off", "toff")]
+    [InlineData("node-a", "wrong")]
+    public async Task L6_RejectionsDoNotRevealWhetherANodeExists(string nodeId, string token)
+    {
+        var registry = new LunaLinkInMemoryNodeRegistry(
+        [
+            new LunaLinkNodeEntry { NodeId = "node-a", TokenHashes = [LunaLinkNodeRegistry.HashToken("ta")] },
+            new LunaLinkNodeEntry { NodeId = "node-off", TokenHashes = [LunaLinkNodeRegistry.HashToken("toff")], Enabled = false }
+        ]);
+        await using var master = await TestMaster.StartAsync(o => { o.AuthMode = LunaLinkAuthMode.PerNode; o.AuthToken = null; }, registry);
+        await using var node = await TestNode.ConnectAsync(master.Port);
+        var ack = await node.HelloAsync(nodeId, token);
+        ack.Accepted.Should().BeFalse();
+        ack.RejectReason.Should().Be("invalid-credentials: Invalid credentials.");
+    }
+
+    [Fact]
+    public void L6_NodeSuppliedTextIsSanitizedForLogs()
+    {
+        LunaLinkServer.LogText("ok name").Should().Be("ok name");
+        LunaLinkServer.LogText("a\r\nFAKE log line\u2028x\u0007").Should().Be("a??FAKE log line?x?");
+        LunaLinkServer.LogText(new string('y', 500)).Should().HaveLength(131).And.EndWith("...");
+        LunaLinkServer.LogText(null).Should().BeEmpty();
+    }
 }
 
 internal static class AlsoExtensions
