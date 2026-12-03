@@ -794,7 +794,7 @@ Rules:
 2. Tokens MUST be compared in constant time. The reference master compares SHA-256 digests with a constant-time comparison.
 3. Two active tokens per node allow rotation without downtime: register the new token, reconfigure the node, then remove the old token. Both are valid in between.
 4. In `Certificate` mode, the client certificate MUST chain to a trusted CA and its subject CN, or a SAN URI of the form `urn:lunalink:node:<NodeId>`, MUST equal `Hello.NodeId`. If the registry entry has a thumbprint, it MUST match as well. The trusted CA is configured explicitly (the reference master refuses to start in `Certificate` mode without one), and the certificate MUST carry the client authentication extended key usage (`1.3.6.1.5.5.7.3.2`). In `PerNode` mode a registered thumbprint is mandatory: a node whose entry has a thumbprint MUST present that certificate, the token alone is not enough.
-5. A disabled entry is rejected with `node-disabled`, an unknown NodeId with `unknown-node`, a wrong token with `invalid-credentials`, a certificate that is not bound to the NodeId with `certificate-mismatch`. Failed attempts count towards the lockout in section 6.7.
+5. A disabled entry is rejected with `node-disabled`, an unknown NodeId with `unknown-node`, a wrong token with `invalid-credentials`, a certificate that is not bound to the NodeId with `certificate-mismatch`. Failed attempts count towards the lockout in section 6.7. A master SHOULD send `unknown-node` and `node-disabled` to the node as `invalid-credentials`, so that an unauthenticated peer cannot find out which NodeIds exist, and keep the precise code in its own log. The reference master does so unless `DetailedRejectReasons` is set.
 
 ### 11.2 Authorization
 

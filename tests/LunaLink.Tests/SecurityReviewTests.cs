@@ -343,6 +343,65 @@ public sealed class SecurityReviewTests
         await using var node2 = await TestNode.ConnectAsync(master.Port);
         (await node2.HelloAsync("bad\nid", "test-token")).RejectReason.Should().StartWith("node-id-required");
     }
+
+    // Found while testing the extensions: a master whose port was taken failed without any log line.
+    [Fact]
+    public async Task PortInUse_IsLoggedAsCritical()
+    {
+        using var blocker = new TcpListener(IPAddress.Any, 0);
+        blocker.Start();
+        var port = ((IPEndPoint)blocker.LocalEndpoint).Port;
+        var logger = new CapturingLogger();
+        var server = new LunaLinkServer(logger, Options.Create(new LunaLinkOptions
+        {
+            Port = port, AuthToken = "t", InboxPath = Path.Combine(TestPaths.NewDir(), "inbox.db")
+        }), new LunaLinkNodeTracker(NullLogger<LunaLinkNodeTracker>.Instance), new RecordingServerCallback());
+        await server.StartAsync(CancellationToken.None);
+        await ServerIntegrationTests.WaitUntilAsync(() => logger.Critical.Count > 0, "no critical log", 5000);
+        server.IsListening.Should().BeFalse();
+        logger.Critical[0].Should().Contain($"Cannot listen on port {port}");
+        server.Dispose();
+    }
+
+    private sealed class CapturingLogger : Microsoft.Extensions.Logging.ILogger<LunaLinkServer>
+    {
+        public List<string> Critical { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == Microsoft.Extensions.Logging.LogLevel.Critical) lock (Critical) Critical.Add(formatter(state, exception));
+        }
+    }
+
+    // L6
+    [Theory]
+    [InlineData("node-x", "ta")]
+    [InlineData("node-off", "toff")]
+    [InlineData("node-a", "wrong")]
+    public async Task L6_RejectionsDoNotRevealWhetherANodeExists(string nodeId, string token)
+    {
+        var registry = new LunaLinkInMemoryNodeRegistry(
+        [
+            new LunaLinkNodeEntry { NodeId = "node-a", TokenHashes = [LunaLinkNodeRegistry.HashToken("ta")] },
+            new LunaLinkNodeEntry { NodeId = "node-off", TokenHashes = [LunaLinkNodeRegistry.HashToken("toff")], Enabled = false }
+        ]);
+        await using var master = await TestMaster.StartAsync(o => { o.AuthMode = LunaLinkAuthMode.PerNode; o.AuthToken = null; }, registry);
+        await using var node = await TestNode.ConnectAsync(master.Port);
+        var ack = await node.HelloAsync(nodeId, token);
+        ack.Accepted.Should().BeFalse();
+        ack.RejectReason.Should().Be("invalid-credentials: Invalid credentials.");
+    }
+
+    [Fact]
+    public void L6_NodeSuppliedTextIsSanitizedForLogs()
+    {
+        LunaLinkServer.LogText("ok name").Should().Be("ok name");
+        LunaLinkServer.LogText("a\r\nFAKE log line\u2028x\u0007").Should().Be("a??FAKE log line?x?");
+        LunaLinkServer.LogText(new string('y', 500)).Should().HaveLength(131).And.EndWith("...");
+        LunaLinkServer.LogText(null).Should().BeEmpty();
+    }
 }
 
 internal static class AlsoExtensions

@@ -36,6 +36,14 @@ public sealed class LunaLinkOptions
     /// </summary>
     public bool AllowNoCrc { get; set; } = true;
 
+    /// <summary>
+    /// Master: send the precise rejection code (<c>unknown-node</c>, <c>node-disabled</c>) to a node whose Hello is
+    /// refused. Off by default: the node then receives <c>invalid-credentials</c> for all three, so an unauthenticated
+    /// peer cannot find out which NodeIds exist (spec section 11.1). The log and the
+    /// <c>lunalink.master.hello_rejected</c> metric always carry the precise code.
+    /// </summary>
+    public bool DetailedRejectReasons { get; set; }
+
     /// <summary>Both sides: enable TCP keepalive on the socket as a second liveness safety net.</summary>
     public bool EnableTcpKeepAlive { get; set; } = true;
 

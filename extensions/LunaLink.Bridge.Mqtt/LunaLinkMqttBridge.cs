@@ -18,6 +18,9 @@ public sealed class LunaLinkMqttBridge : ILunaLinkServerCallback, IAsyncDisposab
     private readonly object _gate = new();
     private readonly ConcurrentDictionary<string, SparkplugEdgeSession> _sessions = new();
     private readonly ConcurrentDictionary<string, long> _bdSeqs = new();
+    // The connection each edge session was last born for. The master also calls OnNodeHelloAsync on every heartbeat,
+    // so only a new connection object means the node really reconnected and needs a new NBIRTH.
+    private readonly ConcurrentDictionary<string, object> _bornFor = new();
     private JsonPublisher? _json;
     private bool _started;
     private bool _stopped;
@@ -90,8 +93,13 @@ public sealed class LunaLinkMqttBridge : ILunaLinkServerCallback, IAsyncDisposab
             return new SparkplugEdgeSession(id, _tracker, _options, _log,
                 () => _bdSeqs.AddOrUpdate(_options.EdgeNodeId(id), 0, (_, last) => (last + 1) & 0xFF));
         });
-        // A node that reconnected to a live session needs a fresh NBIRTH with fresh metadata.
-        if (!created && rebirth) session.RequestRebirth(true);
+        var connection = (object?)_tracker.GetNode(nodeId)?.Connection;
+        var reconnected = connection == null
+            ? rebirth
+            : !ReferenceEquals(_bornFor.GetValueOrDefault(nodeId), connection);
+        if (connection != null) _bornFor[nodeId] = connection;
+        // A node that reconnected to a live session needs a fresh NBIRTH with fresh metadata; a heartbeat does not.
+        if (!created && rebirth && reconnected) session.RequestRebirth(true);
     }
 
     // ---- ILunaLinkServerCallback: forward first, then mirror ----

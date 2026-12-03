@@ -2,6 +2,20 @@
 
 This file lists every revision of the protocol specification ([PROTOCOL.md](PROTOCOL.md)) and every release of the .NET reference library. The versioning and deprecation rules are in section 17 of the specification.
 
+## LunaLink 2.0.1 (2026-12-03)
+
+Closes finding L6 of the [2.0 security review](security-review-2.0.md). No protocol change.
+
+- A refused `Hello` no longer tells the node whether its NodeId exists or is disabled: `unknown-node`, `node-disabled` and `invalid-credentials` are all sent as `invalid-credentials`. The log and the `lunalink.master.hello_rejected` metric keep the precise code. Set `DetailedRejectReasons = true` for the 2.0.0 behaviour.
+- Text supplied by a node (NodeId, node name, tag names, `Error` messages) is logged with control characters replaced and cut to 128 characters, so it cannot forge log lines.
+- A failed `HistoryBatch` is answered with `Error = "processing-failed"`; the application's exception text stays in the master log.
+- A master that cannot listen on its port (for example because the port is taken) now logs a critical error. Without a generic host the failure used to be silent.
+
+### Extensions (preview)
+
+- `LunaLink.Bridge.Mqtt`: a heartbeat no longer makes the bridge send a new NBIRTH. The master calls `OnNodeHelloAsync` at every heartbeat, and the bridge took each call for a reconnect. Found by testing with an independent Sparkplug B host (pysparkplug).
+- `extensions/interop`: checks of the OPC UA facade with asyncua and of the Sparkplug B bridge with pysparkplug and Mosquitto.
+
 ## Protocol revision 2.0 and LunaLink 2.0.0 (2026-12-03)
 
 The frame version stays `1`. Every new feature is negotiated with a capability token, so 1.x nodes and masters keep working with 2.0 peers.

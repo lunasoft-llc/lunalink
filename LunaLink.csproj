@@ -3,7 +3,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>2.0.0</Version>
+    <Version>2.0.1</Version>
     <Authors>LunaSoft</Authors>
     <Description>LunaLink node-to-master communication and data synchronization library.</Description>
     <PackageTags>iot;scada;lunasoft;industrial-automation;telemetry;protocol</PackageTags>

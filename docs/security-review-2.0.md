@@ -14,7 +14,7 @@ Each fix has a regression test in `tests/LunaLink.Tests/SecurityReviewTests.cs`.
 
 ## Findings and status
 
-| ID | Severity | Finding | Status in 2.0.0 |
+| ID | Severity | Finding | Status |
 |---|---|---|---|
 | H1 | High | The K4os `LZ4Pickler` length field was trusted: a 30-byte frame sent before `Hello` made the master allocate up to 2 GiB. | **Fixed.** The library decodes the container itself and checks the announced size against the receive limit before allocating. Before `Hello` the limit is 64 KiB. |
 | H2 | High | A name pattern in `OwnedTags` authorized any TagId sent with a matching name, so a node could publish values for another node's TagId. Events were not checked at all. | **Fixed.** The TagId is bound to the first node that publishes it under an owned name; a TagId bound to, or explicitly listed for, another node is refused. Bindings persist in the inbox. Event `SourceTagId` is checked too (spec 11.2). |
@@ -31,7 +31,7 @@ Each fix has a regression test in `tests/LunaLink.Tests/SecurityReviewTests.cs`.
 | L3 | Low | Registry changes did not affect live sessions. | **Fixed.** At each heartbeat the master closes a session whose entry was removed, disabled or had all its tokens replaced, and applies new permissions. |
 | L4 | Low | A node could make a browse accumulate without bound. | **Fixed.** At most 200 000 tags and 10 000 pages. |
 | L5 | Low | Node state updates from a replaced connection could overwrite a newer registration. | **Fixed.** Updates use compare-and-swap. |
-| L6 | Low | `unknown-node` and `invalid-credentials` can be told apart; node-supplied text is logged unescaped; history errors return the application's exception text. | **Open.** Documented trade-offs, planned for a minor release. |
+| L6 | Low | `unknown-node` and `invalid-credentials` can be told apart; node-supplied text is logged unescaped; history errors return the application's exception text. | **Fixed in 2.0.1.** Refusals are sent as `invalid-credentials` (precise code in the log and metric, `DetailedRejectReasons` restores it), node text is sanitized before logging, and history errors are reported as `processing-failed`. |
 | L7 | Low | Nodes executed frames received before `HelloAck`; the C node treated `ExpiresAtMs = 0` as "never expires". | **Fixed.** The .NET node and the C node (lunalink-esp32 0.2.0) ignore every frame except `HelloAck`, `Error` and `Pong` until the session is established. The C node refuses a write without expiry or without `CommandId` with `Failed`. |
 | L8 | Low | The host (OpenSSL) TLS handshake of the C node had no overall deadline. | **Fixed** in lunalink-esp32 0.2.0: one total deadline (15 s by default). The ESP-IDF transport already had one. |
 
@@ -50,4 +50,3 @@ Each fix has a regression test in `tests/LunaLink.Tests/SecurityReviewTests.cs`.
 ## Still to do
 
 - Commission the independent external review (roadmap B6) and publish its summary here.
-- Address L6.
