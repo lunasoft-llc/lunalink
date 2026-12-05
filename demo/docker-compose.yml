@@ -1,0 +1,62 @@
+# LunaLink store-and-forward demo: one master, two edge nodes and a flaky network between them.
+#
+#   docker compose up
+#
+# Each node publishes DEMO_BATCHES batches (temperature, pressure and a counter) at DEMO_RATE per second.
+# After CUT_AFTER seconds Toxiproxy drops both links for CUT_FOR seconds. The nodes keep writing to their
+# SQLite outbox, replay it when the links come back, and the master prints how many batches were lost or
+# duplicated. Every container exits when the run is over.
+
+name: lunalink-demo
+
+x-demo: &demo
+  build:
+    context: ..
+    dockerfile: demo/Dockerfile
+  image: lunalink-demo:local
+  tmpfs: /data
+  environment: &demo-env
+    DEMO_BATCHES: ${DEMO_BATCHES:-300}
+    DEMO_RATE: ${DEMO_RATE:-25}
+    DEMO_TOKEN: demo-token
+    DEMO_TIMEOUT_SECONDS: 120
+
+services:
+  master:
+    <<: *demo
+    command: ["master"]
+    environment:
+      <<: *demo-env
+      DEMO_EXPECTED_NODES: node-1,node-2
+
+  network:
+    build:
+      context: .
+      dockerfile: network.Dockerfile
+    image: lunalink-demo-network:local
+    environment:
+      CUT_AFTER: ${CUT_AFTER:-4}
+      CUT_FOR: ${CUT_FOR:-5}
+      MASTER: master:7788
+      LINKS: node-1=17001 node-2=17002
+    depends_on: [master]
+
+  node-1:
+    <<: *demo
+    command: ["node"]
+    environment:
+      <<: *demo-env
+      DEMO_NODE_ID: node-1
+      DEMO_MASTER_HOST: network
+      DEMO_MASTER_PORT: 17001
+    depends_on: [master, network]
+
+  node-2:
+    <<: *demo
+    command: ["node"]
+    environment:
+      <<: *demo-env
+      DEMO_NODE_ID: node-2
+      DEMO_MASTER_HOST: network
+      DEMO_MASTER_PORT: 17002
+    depends_on: [master, network]

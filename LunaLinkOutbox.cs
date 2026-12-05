@@ -16,6 +16,8 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
     private readonly ILogger<LunaLinkOutbox> _logger;
     private readonly SemaphoreSlim _lock = new(1, 1);
     private SqliteConnection? _db;
+    private readonly object _initGate = new();
+    private Task? _initialization;
 
     /// <summary>Test-only fault injection (for example a full disk).</summary>
     internal ILunaLinkFaultInjector? FaultInjector { get; set; }
@@ -33,9 +35,28 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
         _dbPath = string.IsNullOrWhiteSpace(path) ? Path.Combine(LunaLinkPaths.DataDirectory, "outbox.db") : path;
     }
 
-    public async Task InitializeAsync(CancellationToken ct = default)
+    /// <summary>
+    /// Opens the outbox database. Safe to call more than once and from several threads: every caller waits for
+    /// the same initialization. Enqueueing initializes the outbox on demand, so calling this first is optional.
+    /// </summary>
+    public Task InitializeAsync(CancellationToken ct = default)
     {
-        if (_db is not null) return;
+        Task initialization;
+        lock (_initGate)
+        {
+            if (_initialization is null || _initialization.IsFaulted || _initialization.IsCanceled)
+                _initialization = Task.Run(() => InitializeCoreAsync(ct), CancellationToken.None);
+            initialization = _initialization;
+        }
+        return initialization.IsCompletedSuccessfully ? Task.CompletedTask : initialization.WaitAsync(ct);
+    }
+
+    /// <summary>True once the database is open and migrated.</summary>
+    [System.Diagnostics.CodeAnalysis.MemberNotNullWhen(true, nameof(_db))]
+    private bool IsReady => Volatile.Read(ref _initialization) is { IsCompletedSuccessfully: true };
+
+    private async Task InitializeCoreAsync(CancellationToken ct)
+    {
         Directory.CreateDirectory(Path.GetDirectoryName(_dbPath)!);
         try
         {
@@ -94,6 +115,8 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
             UPDATE outbox SET sequence=id WHERE sequence IS NULL;
             UPDATE metadata SET value=MAX(value, COALESCE((SELECT MAX(sequence)+1 FROM outbox), 1)) WHERE key='next_sequence';
             CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_sequence ON outbox(sequence);
+            -- Retention runs on every enqueue; without this index it scans the whole outbox each time.
+            CREATE INDEX IF NOT EXISTS idx_outbox_created_at ON outbox(created_at);
             """;
         await migrate.ExecuteNonQueryAsync(ct);
         _logger.LogInformation("LunaLink outbox initialized at {Path}", _dbPath);
@@ -140,7 +163,8 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
     /// <summary>Persists a batch of values and, optionally, events (spec section 8.7) under the next NodeSequence.</summary>
     public async Task<long> EnqueueBatchAsync(TagDeltaItem[] deltas, EventItem[]? events, CancellationToken ct = default)
     {
-        if (_db == null) throw new InvalidOperationException("Outbox is not initialized.");
+        await InitializeAsync(ct);
+        if (!IsReady) throw new InvalidOperationException("Outbox could not be initialized.");
         var payload = MessagePackSerializer.Serialize(deltas);
         var eventPayload = events is { Length: > 0 } ? MessagePackSerializer.Serialize(events) : null;
         await _lock.WaitAsync(ct);
@@ -189,7 +213,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
 
     public async Task<List<LunaLinkOutboxBatch>> GetPendingSequenceBatchesAsync(int limit, CancellationToken ct = default)
     {
-        if (_db == null) return [];
+        if (!IsReady) return [];
         await _lock.WaitAsync(ct);
         try
         {
@@ -218,7 +242,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
 
     public async Task<long?> GetLatestPendingSequenceAsync(CancellationToken ct = default)
     {
-        if (_db == null) return null;
+        if (!IsReady) return null;
         await _lock.WaitAsync(ct);
         try
         {
@@ -232,7 +256,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
 
     public async Task<int> DeleteThroughSequenceAsync(long sequence, CancellationToken ct = default)
     {
-        if (_db == null) return 0;
+        if (!IsReady) return 0;
         await _lock.WaitAsync(ct);
         try
         {
@@ -246,7 +270,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
 
     private async Task ExecuteByIdAsync(string sql, long id, CancellationToken ct)
     {
-        if (_db == null) return;
+        if (!IsReady) return;
         await _lock.WaitAsync(ct);
         try
         {
@@ -261,7 +285,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
     /// <summary>Events of every batch up to and including <paramref name="sequence"/> (a resync baseline must carry them).</summary>
     public async Task<EventItem[]> GetEventsThroughSequenceAsync(long sequence, CancellationToken ct = default)
     {
-        if (_db == null) return [];
+        if (!IsReady) return [];
         await _lock.WaitAsync(ct);
         try
         {
@@ -280,7 +304,8 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
     /// <summary>Keeps an event durable until a master with <c>events-v1</c> accepts the session (spec section 8.7).</summary>
     public async Task EnqueuePendingEventAsync(EventItem item, CancellationToken ct = default)
     {
-        if (_db == null) throw new InvalidOperationException("Outbox is not initialized.");
+        await InitializeAsync(ct);
+        if (!IsReady) throw new InvalidOperationException("Outbox could not be initialized.");
         await _lock.WaitAsync(ct);
         try
         {
@@ -297,7 +322,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
     /// <summary>Number of events waiting for a master with <c>events-v1</c>.</summary>
     public async Task<long> GetPendingEventCountAsync(CancellationToken ct = default)
     {
-        if (_db == null) return 0;
+        if (!IsReady) return 0;
         await _lock.WaitAsync(ct);
         try
         {
@@ -311,7 +336,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
     /// <summary>Moves waiting events into one outbox batch, atomically. Returns the number moved.</summary>
     public async Task<int> MovePendingEventsToOutboxAsync(CancellationToken ct = default)
     {
-        if (_db == null) return 0;
+        if (!IsReady) return 0;
         await _lock.WaitAsync(ct);
         try
         {
@@ -356,7 +381,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
 
     public async Task<long> GetPendingCountAsync(CancellationToken ct = default)
     {
-        if (_db == null) return 0;
+        if (!IsReady) return 0;
         await _lock.WaitAsync(ct);
         try
         {
@@ -369,7 +394,7 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
 
     public async Task<LunaLinkOutboxStats> GetStatsAsync(CancellationToken ct = default)
     {
-        if (_db == null) return new(0, 0, 0, 0);
+        if (!IsReady) return new(0, 0, 0, 0);
         await _lock.WaitAsync(ct);
         try
         {
@@ -426,6 +451,10 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        // Do not close the connection under an initialization that is still running.
+        var initialization = Volatile.Read(ref _initialization);
+        if (initialization != null)
+            await initialization.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         if (_db != null) await _db.DisposeAsync();
         _lock.Dispose();
     }

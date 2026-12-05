@@ -1,0 +1,57 @@
+name: Bug report
+description: Something in LunaLink does not work as documented
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem. Please report security vulnerabilities privately instead (see SECURITY.md).
+        Never paste authentication tokens, private keys or production endpoints.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: A minimal configuration and code that shows the problem. The demo in `demo/` or a failing test is ideal.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: LunaLink version
+      placeholder: "2.0.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: role
+    attributes:
+      label: Which side is affected?
+      multiple: true
+      options:
+        - Master (.NET)
+        - Node (.NET)
+        - Node (ESP32 / C)
+        - Node (Python)
+        - Node (Go)
+        - Bridge.Mqtt
+        - OpcUa
+        - Conformance tool or other tools
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, .NET version, TLS on or off, network setup if relevant.
+      placeholder: "Ubuntu 24.04, .NET 10.0.1, TLS on"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant, sanitized log output from master and node.
+      render: text

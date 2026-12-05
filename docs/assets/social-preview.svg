@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <title>LunaLink: lossless store-and-forward telemetry from edge nodes to SCADA, even over flaky links.</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#13233a"/>
+    </linearGradient>
+    <linearGradient id="link" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#0f766e"/>
+      <stop offset="1" stop-color="#14b8a6"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5eead4"/>
+    </marker>
+    <style>
+      text { font-family: "Segoe UI", "Inter", "Helvetica Neue", Arial, sans-serif; }
+      .mono { font-family: "Cascadia Mono", "JetBrains Mono", Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <path d="M0,600 L1280,520 L1280,640 L0,640 z" fill="#14b8a6" opacity="0.06"/>
+
+  <!-- Title and tagline -->
+  <text x="80" y="150" font-size="96" font-weight="700" fill="#f8fafc" letter-spacing="-1">LunaLink</text>
+  <text x="82" y="212" font-size="34" fill="#cbd5e1">Lossless store-and-forward telemetry from edge nodes</text>
+  <text x="82" y="256" font-size="34" fill="#cbd5e1">to SCADA, even over flaky links.</text>
+
+  <!-- Edge nodes -->
+  <g font-size="24" fill="#e2e8f0">
+    <g transform="translate(80,330)">
+      <rect width="250" height="64" rx="12" fill="#1e293b" stroke="#334155" stroke-width="2"/>
+      <ellipse cx="34" cy="22" rx="14" ry="5" fill="none" stroke="#5eead4" stroke-width="2"/>
+      <path d="M20,22 v20 a14,5 0 0 0 28,0 v-20" fill="none" stroke="#5eead4" stroke-width="2"/>
+      <text x="64" y="41">PLC gateway</text>
+    </g>
+    <g transform="translate(80,412)">
+      <rect width="250" height="64" rx="12" fill="#1e293b" stroke="#334155" stroke-width="2"/>
+      <ellipse cx="34" cy="22" rx="14" ry="5" fill="none" stroke="#5eead4" stroke-width="2"/>
+      <path d="M20,22 v20 a14,5 0 0 0 28,0 v-20" fill="none" stroke="#5eead4" stroke-width="2"/>
+      <text x="64" y="41">ESP32 node</text>
+    </g>
+    <g transform="translate(80,494)">
+      <rect width="250" height="64" rx="12" fill="#1e293b" stroke="#334155" stroke-width="2"/>
+      <ellipse cx="34" cy="22" rx="14" ry="5" fill="none" stroke="#5eead4" stroke-width="2"/>
+      <path d="M20,22 v20 a14,5 0 0 0 28,0 v-20" fill="none" stroke="#5eead4" stroke-width="2"/>
+      <text x="64" y="41">Edge PC</text>
+    </g>
+  </g>
+  <text x="80" y="596" font-size="18" fill="#94a3b8">edge nodes with a durable outbox</text>
+
+  <!-- Flaky links into LunaLink -->
+  <g stroke="#64748b" stroke-width="3" fill="none" stroke-dasharray="10 8">
+    <path d="M330,362 C410,362 420,444 482,444"/>
+    <path d="M330,444 L482,444"/>
+    <path d="M330,526 C410,526 420,444 482,444"/>
+  </g>
+
+  <!-- LunaLink -->
+  <g transform="translate(486,384)">
+    <rect width="300" height="120" rx="18" fill="url(#link)"/>
+    <text x="150" y="56" font-size="38" font-weight="700" fill="#ffffff" text-anchor="middle">LunaLink</text>
+    <text x="150" y="92" font-size="19" fill="#ccfbf1" text-anchor="middle">sequence · ACK · replay</text>
+  </g>
+
+  <!-- To the master -->
+  <path d="M786,444 L900,444" stroke="#5eead4" stroke-width="4" fill="none" marker-end="url(#arrow)"/>
+
+  <!-- SCADA master -->
+  <g transform="translate(906,374)">
+    <rect width="294" height="140" rx="16" fill="#1e293b" stroke="#5eead4" stroke-width="2"/>
+    <rect x="24" y="24" width="72" height="48" rx="6" fill="none" stroke="#5eead4" stroke-width="2"/>
+    <path d="M32,62 l14,-14 l12,8 l18,-20 l12,10" fill="none" stroke="#5eead4" stroke-width="2"/>
+    <text x="114" y="58" font-size="28" font-weight="600" fill="#f8fafc">SCADA</text>
+    <text x="114" y="90" font-size="28" font-weight="600" fill="#f8fafc">master</text>
+    <text x="24" y="122" font-size="17" fill="#94a3b8">0 lost · 0 duplicates</text>
+  </g>
+
+  <text x="1200" y="596" font-size="20" fill="#94a3b8" text-anchor="end" class="mono">github.com/lunasoft-llc/lunalink</text>
+</svg>
