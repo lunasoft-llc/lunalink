@@ -423,22 +423,21 @@ namespace LunaLink.Demo
                 await Task.Delay(100, ct);
                 var up = client.IsRegistered;
                 var pending = (await outbox.GetStatsAsync(ct)).PendingBatches;
-                if (!up && everUp) peak = Math.Max(peak, pending);
+                if (!up && !everUp) continue; // still starting up
+                if (!up) peak = Math.Max(peak, pending);
                 var changed = wasUp != up;
                 if (!changed && DateTime.UtcNow - lastPrint < interval) continue;
 
                 var counts = $"published {published(),3}/{total}   outbox {pending,4}";
-                if (up && changed && everUp)
+                if (up && changed && everUp && peak > 0)
                 {
-                    Out.Line($"{Out.Green("link UP")}    {counts}   reconnected, replaying a backlog of ~{peak} batches");
+                    Out.Line($"{Out.Green("link UP")}    {counts}   reconnected, replaying ~{peak} batches");
                     peak = 0;
                 }
                 else if (up)
                     Out.Line($"{Out.Green("link UP")}    {counts}");
-                else if (!everUp)
-                    Out.Line($"{Out.Yellow("connecting")} {counts}");
                 else
-                    Out.Line($"{Out.Red("link DOWN")}  {counts}   {Out.Yellow("buffering batches in the SQLite outbox")}");
+                    Out.Line($"{Out.Red("link DOWN")}  {counts}   {Out.Yellow("buffering in the SQLite outbox")}");
                 wasUp = up;
                 everUp |= up;
                 lastPrint = DateTime.UtcNow;

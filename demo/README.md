@@ -66,3 +66,23 @@ DEMO_BATCHES=1000 DEMO_RATE=50 CUT_AFTER=5 CUT_FOR=15 docker compose up
 - [`network.sh`](network.sh): runs [Toxiproxy](https://github.com/Shopify/toxiproxy) between each node and the master, and disables the proxies to cut the links.
 - The nodes set `OutboxReplayCollapseThreshold = 0`, so every buffered batch is replayed. With the library default, a backlog of 1,024 batches or more is replaced by a full-state resync, which keeps the latest value of each tag but not the intermediate ones (see [Reliability guarantees](../README.md#reliability-guarantees)).
 - Data lives in `tmpfs`, so every `docker compose up` starts from empty outboxes and an empty master inbox.
+
+## Record the GIF
+
+[`demo.tape`](demo.tape) is a [VHS](https://github.com/charmbracelet/vhs) script that records `docs/assets/demo.gif` (about 15 seconds, 1280×800, roughly 116 columns). Run it from the repository root with VHS installed locally:
+
+```shell
+vhs demo/demo.tape
+```
+
+or with the VHS container image plus the Docker CLI, talking to your Docker daemon through its socket:
+
+```shell
+cat > /tmp/vhs-docker.Dockerfile <<'DOCKERFILE'
+FROM ghcr.io/charmbracelet/vhs
+COPY --from=docker:cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker:cli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
+DOCKERFILE
+docker build -t vhs-docker -f /tmp/vhs-docker.Dockerfile /tmp
+docker run --rm -v "$PWD:/vhs" -v /var/run/docker.sock:/var/run/docker.sock vhs-docker demo/demo.tape
+```
