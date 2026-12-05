@@ -20,21 +20,41 @@ jobs:
           dotnet-version: '10.0.x'
       - name: Restore
         run: dotnet restore LunaLink.csproj --source https://api.nuget.org/v3/index.json
+      # In a multi-line pwsh step only the exit code of the last native command fails the step,
+      # so every dotnet call below is checked explicitly.
       - name: Restore tests and extensions
+        shell: pwsh
         run: |
-          dotnet restore tests/LunaLink.Tests/LunaLink.Tests.csproj --source https://api.nuget.org/v3/index.json
-          dotnet restore extensions/LunaLink.Bridge.Mqtt.Tests/LunaLink.Bridge.Mqtt.Tests.csproj --source https://api.nuget.org/v3/index.json
-          dotnet restore extensions/LunaLink.OpcUa.Tests/LunaLink.OpcUa.Tests.csproj --source https://api.nuget.org/v3/index.json
+          foreach ($project in @(
+              'tests/LunaLink.Tests/LunaLink.Tests.csproj',
+              'extensions/LunaLink.Bridge.Mqtt.Tests/LunaLink.Bridge.Mqtt.Tests.csproj',
+              'extensions/LunaLink.OpcUa.Tests/LunaLink.OpcUa.Tests.csproj')) {
+            dotnet restore $project --source https://api.nuget.org/v3/index.json
+            if ($LASTEXITCODE -ne 0) { throw "dotnet restore failed for $project (exit $LASTEXITCODE)." }
+          }
       - name: Test
+        shell: pwsh
         run: |
-          dotnet test tests/LunaLink.Tests/LunaLink.Tests.csproj --no-restore
-          dotnet test extensions/LunaLink.Bridge.Mqtt.Tests/LunaLink.Bridge.Mqtt.Tests.csproj --no-restore
-          dotnet test extensions/LunaLink.OpcUa.Tests/LunaLink.OpcUa.Tests.csproj --no-restore
+          # Run every test project, then fail if any of them failed.
+          $failed = @()
+          foreach ($project in @(
+              'tests/LunaLink.Tests/LunaLink.Tests.csproj',
+              'extensions/LunaLink.Bridge.Mqtt.Tests/LunaLink.Bridge.Mqtt.Tests.csproj',
+              'extensions/LunaLink.OpcUa.Tests/LunaLink.OpcUa.Tests.csproj')) {
+            dotnet test $project --no-restore
+            if ($LASTEXITCODE -ne 0) { $failed += $project }
+          }
+          if ($failed.Count -gt 0) { throw "Tests failed in: $($failed -join ', ')" }
       - name: Pack
+        shell: pwsh
         run: |
-          dotnet pack LunaLink.csproj -c Release --no-restore -o artifacts
-          dotnet pack extensions/LunaLink.Bridge.Mqtt/LunaLink.Bridge.Mqtt.csproj -c Release --no-restore -o artifacts
-          dotnet pack extensions/LunaLink.OpcUa/LunaLink.OpcUa.csproj -c Release --no-restore -o artifacts
+          foreach ($project in @(
+              'LunaLink.csproj',
+              'extensions/LunaLink.Bridge.Mqtt/LunaLink.Bridge.Mqtt.csproj',
+              'extensions/LunaLink.OpcUa/LunaLink.OpcUa.csproj')) {
+            dotnet pack $project -c Release --no-restore -o artifacts
+            if ($LASTEXITCODE -ne 0) { throw "dotnet pack failed for $project (exit $LASTEXITCODE)." }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: nuget-package
