@@ -1,0 +1,88 @@
+name: Release
+
+# Push a tag such as v2.0.2 to build, test and pack, and to create a GitHub Release whose notes are the
+# matching "LunaLink 2.0.2" section of CHANGELOG.md. The packages are pushed to NuGet only when the
+# NUGET_API_KEY secret exists; otherwise they are attached to the release and nothing is published.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Check the tag against the package version
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          project_version="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' LunaLink.csproj | head -n 1)"
+          if [ "$version" != "$project_version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match <Version>$project_version</Version> in LunaLink.csproj."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          case "$version" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;; *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;; esac
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          bash .github/scripts/release-notes.sh "${{ steps.version.outputs.version }}" > release-notes.md
+          # Relative links in the changelog point into the repository; make them absolute for the release page.
+          sed -E -i "s#\]\((\./)?([^)#:][^):]*)\)#](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/\2)#g" release-notes.md
+          cat release-notes.md
+
+      - name: Build
+        run: dotnet build LunaLink.csproj -c Release
+
+      - name: Test
+        run: |
+          dotnet test tests/LunaLink.Tests/LunaLink.Tests.csproj -c Release
+          dotnet test extensions/LunaLink.Bridge.Mqtt.Tests/LunaLink.Bridge.Mqtt.Tests.csproj -c Release
+          dotnet test extensions/LunaLink.OpcUa.Tests/LunaLink.OpcUa.Tests.csproj -c Release
+
+      - name: Pack
+        run: |
+          dotnet pack LunaLink.csproj -c Release -o artifacts
+          dotnet pack extensions/LunaLink.Bridge.Mqtt/LunaLink.Bridge.Mqtt.csproj -c Release -o artifacts
+          dotnet pack extensions/LunaLink.OpcUa/LunaLink.OpcUa.csproj -c Release -o artifacts
+          ls -l artifacts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nuget-packages
+          path: artifacts/*.nupkg
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          if [ "${{ steps.version.outputs.prerelease }}" = "true" ]; then prerelease="--prerelease"; fi
+          gh release create "$GITHUB_REF_NAME" artifacts/*.nupkg \
+            --title "LunaLink ${{ steps.version.outputs.version }}" \
+            --notes-file release-notes.md \
+            --verify-tag $prerelease
+
+      - name: Publish to NuGet
+        if: ${{ env.NUGET_API_KEY != '' }}
+        run: |
+          for package in artifacts/*.nupkg; do
+            dotnet nuget push "$package" --api-key "$NUGET_API_KEY" \
+              --source https://api.nuget.org/v3/index.json --skip-duplicate
+          done
+
+      - name: Note that NuGet publishing was skipped
+        if: ${{ env.NUGET_API_KEY == '' }}
+        run: echo "::notice::NUGET_API_KEY is not set, so the packages were attached to the release but not pushed to NuGet."
