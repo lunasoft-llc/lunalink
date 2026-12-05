@@ -2,14 +2,23 @@ name: Fuzz
 
 # Coverage-guided fuzzing of the decoders with SharpFuzz and libFuzzer: weekly and on demand.
 # Pushes and pull requests run the shorter in-process fuzz smoke test in ci.yml instead.
+#
+# The corpus grown by each run is kept as the fuzz-corpus artifact (30 days) and seeds the next run,
+# so the weekly runs build on each other instead of starting from tools/LunaLink.Fuzz/corpus every time.
 
 on:
   schedule:
     - cron: '0 3 * * 1'
   workflow_dispatch:
+    inputs:
+      minutes:
+        description: Fuzzing time in minutes
+        required: false
+        default: '20'
 
 permissions:
   contents: read
+  actions: read   # to download the corpus of earlier runs
 
 jobs:
   libfuzzer:
@@ -28,12 +37,40 @@ jobs:
         run: |
           dotnet publish tools/LunaLink.Fuzz -c Release -o fuzz-out
           sharpfuzz fuzz-out/LunaLink.dll
-      - name: Fuzz for 20 minutes
+
+      - name: Seed corpus from the repository and the last run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp -r tools/LunaLink.Fuzz/corpus work-corpus
+          # The newest earlier run that still has a fuzz-corpus artifact; none on the first run or after 30 idle days.
+          for run_id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow fuzz.yml --status completed --limit 10 \
+                            --json databaseId --jq '.[].databaseId'); do
+            if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name fuzz-corpus --dir previous-corpus 2>/dev/null; then
+              echo "Seeding from the corpus of run $run_id."
+              # Files are named by content hash, so copying merges without collisions.
+              cp -n previous-corpus/* work-corpus/ 2>/dev/null || true
+              break
+            fi
+          done
+          echo "Corpus: $(ls work-corpus | wc -l) inputs, $(du -sh work-corpus | cut -f1)."
+
+      - name: Fuzz
+        env:
+          MINUTES: ${{ inputs.minutes || '20' }}
         run: |
           mkdir -p findings
-          cp -r tools/LunaLink.Fuzz/corpus work-corpus
           ./libfuzzer-dotnet --target_path=fuzz-out/lunalink-fuzz --target_arg=libfuzzer \
-            -max_total_time=1200 -timeout=10 -artifact_prefix=findings/ work-corpus
+            -max_total_time=$((MINUTES * 60)) -timeout=10 -artifact_prefix=findings/ work-corpus
+          echo "Corpus after fuzzing: $(ls work-corpus | wc -l) inputs."
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuzz-corpus
+          path: work-corpus/
+          retention-days: 30
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
