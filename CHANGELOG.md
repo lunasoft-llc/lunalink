@@ -2,10 +2,15 @@
 
 This file lists every revision of the protocol specification ([docs/PROTOCOL.md](docs/PROTOCOL.md)) and every release of the .NET reference library. The versioning and deprecation rules are in section 17 of the specification.
 
-## Unreleased
+## LunaLink 2.0.2 (2026-12-05)
+
+Two fixes in the node outbox. No protocol change.
 
 - Fix: queueing into a large outbox no longer slows down. Every enqueue applies the retention rule, which scanned the whole outbox because `created_at` had no index; with 20,000 pending batches the queue rate fell from about 1,100 to about 100 batches/s. The outbox now has an index on `created_at`, created automatically when an existing outbox is opened.
 - Fix: publishing right after `LunaLinkClient.StartAsync` no longer throws `InvalidOperationException: Outbox is not initialized.` Since .NET 10, `BackgroundService.StartAsync` returns before `ExecuteAsync` has opened the outbox. `LunaLinkOutbox` now opens itself on the first enqueue, and `InitializeAsync` can be called concurrently: every caller waits for the same initialization. Calling `InitializeAsync` first is still allowed but no longer required.
+
+### Repository
+
 - `demo/`: a one-command Docker demo (one master, two nodes, Toxiproxy) that cuts the network and shows 0 lost and 0 duplicated batches.
 - `tools/LunaLink.Benchmarks` (`lunalink-bench`): throughput, end-to-end latency and outbox drain measurements against a real master and real nodes. Results in [docs/benchmarks.md](docs/benchmarks.md).
 - Release workflow: pushing a `v*` tag builds, tests and packs, creates a GitHub Release from the matching section of this file, and pushes to NuGet when the `NUGET_API_KEY` secret is set.

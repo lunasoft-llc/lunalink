@@ -1,6 +1,6 @@
 # Benchmarks
 
-Measured with [`tools/LunaLink.Benchmarks`](../tools/LunaLink.Benchmarks) (`lunalink-bench`), LunaLink 2.0.1, on 2026-12-05.
+Measured with [`tools/LunaLink.Benchmarks`](../tools/LunaLink.Benchmarks) (`lunalink-bench`), LunaLink 2.0.1 (outbox drain: 2.0.2), on 2026-12-05.
 
 **Summary:** about 250 batches/s per master on a laptop NVMe SSD with every batch fsynced; 52,000 to 107,000 values/s with 1,000 values per batch; p50 end-to-end latency of 2 ms (Windows) to 4 ms (Linux VM) at 100 batches/s. The batch rate is limited by durable SQLite commits, not by the protocol or the CPU.
 
@@ -68,7 +68,7 @@ No run delivered a batch twice to the master callback, and the drain runs delive
 
 - **The batch rate is bound by fsync.** Each batch is committed on the node when it is queued, when its send attempt is recorded and when it is deleted, and once more in the master inbox, each time with `synchronous=FULL`. One node and four nodes reach almost the same total on Windows because they share one disk. Larger batches cost little more per commit, which is why values/s grows almost tenfold from 100 to 1,000 values per batch. If you sample many tags, send one batch per scan cycle rather than one per value.
 - **The Linux latency tail comes from the VM's disk.** The p50 is close to Windows, but p95 and p99 are 60 to 70 ms, which matches slow fsyncs on the Docker Desktop virtual disk. These numbers say little about Linux on bare metal; a run on real Linux hardware would be a better reference.
-- **Queueing no longer slows down as the outbox grows.** Up to 2.0.1, every enqueue applied the retention rule with a full scan of the outbox, because `created_at` had no index. The queue rate fell from about 1,100 batches/s with an empty outbox to about 100 batches/s at 20,000 pending batches (170 batches/s on average over the whole 20,000-batch run on Windows, 250 on Linux). With the index added in the next release, the rate stays at about 1,100 batches/s throughout; the drain tables above were measured with the fix.
+- **Queueing no longer slows down as the outbox grows.** Up to 2.0.1, every enqueue applied the retention rule with a full scan of the outbox, because `created_at` had no index. The queue rate fell from about 1,100 batches/s with an empty outbox to about 100 batches/s at 20,000 pending batches (170 batches/s on average over the whole 20,000-batch run on Windows, 250 on Linux). With the index added in 2.0.2, the rate stays at about 1,100 batches/s throughout; the drain tables above were measured with the fix.
 - These are single-machine numbers with no network latency. Over a real link, the delivery window (16 batches by default) decides how much of the round trip is hidden.
 
 ## Run it yourself
