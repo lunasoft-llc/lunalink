@@ -1,0 +1,41 @@
+name: Fuzz
+
+# Coverage-guided fuzzing of the decoders with SharpFuzz and libFuzzer: weekly and on demand.
+# Pushes and pull requests run the shorter in-process fuzz smoke test in ci.yml instead.
+
+on:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  libfuzzer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install SharpFuzz and libfuzzer-dotnet
+        run: |
+          dotnet tool install --global SharpFuzz.CommandLine
+          curl -sSL -o libfuzzer-dotnet https://github.com/Metalnem/libfuzzer-dotnet/releases/latest/download/libfuzzer-dotnet-ubuntu
+          chmod +x libfuzzer-dotnet
+      - name: Build and instrument
+        run: |
+          dotnet publish tools/LunaLink.Fuzz -c Release -o fuzz-out
+          sharpfuzz fuzz-out/LunaLink.dll
+      - name: Fuzz for 20 minutes
+        run: |
+          mkdir -p findings
+          cp -r tools/LunaLink.Fuzz/corpus work-corpus
+          ./libfuzzer-dotnet --target_path=fuzz-out/lunalink-fuzz --target_arg=libfuzzer \
+            -max_total_time=1200 -timeout=10 -artifact_prefix=findings/ work-corpus
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-findings
+          path: findings/
