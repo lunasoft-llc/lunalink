@@ -66,7 +66,6 @@ var nodeOptions = Options.Create(new LunaLinkOptions
     MasterHost = "127.0.0.1", Port = 7788, NodeId = "line-1", AuthToken = "change-me"
 });
 await using var outbox = new LunaLinkOutbox(nodeOptions, NullLogger<LunaLinkOutbox>.Instance);
-await outbox.InitializeAsync();
 using var node = new LunaLinkClient(NullLogger<LunaLinkClient>.Instance, nodeOptions, new QuietNode(), outbox);
 await node.StartAsync(CancellationToken.None);
 
