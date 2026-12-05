@@ -355,7 +355,6 @@ namespace LunaLink.Demo
             var opts = Settings.Options(options);
             var node = new DemoNode();
             await using var outbox = new LunaLinkOutbox(opts, NullLogger<LunaLinkOutbox>.Instance, Path.Combine(dir, "outbox.db"));
-            await outbox.InitializeAsync(ct);
             using var client = new LunaLinkClient(NullLogger<LunaLinkClient>.Instance, opts, node, outbox);
             await client.StartAsync(ct);
             Out.Line($"{Out.Bold(nodeId)} publishing {batches} batches at {rate}/s to {options.MasterHost}:{options.Port}");

@@ -308,7 +308,6 @@ internal static class Bench
                 OutboxReplayCollapseThreshold = 0
             });
             var outbox = new LunaLinkOutbox(options, NullLogger<LunaLinkOutbox>.Instance, Path.Combine(dir, "outbox.db"));
-            await outbox.InitializeAsync();
             var client = new LunaLinkClient(NullLogger<LunaLinkClient>.Instance, options, new SilentNode(), outbox);
             await client.StartAsync(CancellationToken.None);
             if (waitRegistered) await WaitUntilAsync(() => client.IsRegistered, TimeSpan.FromSeconds(15));
