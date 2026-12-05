@@ -78,19 +78,7 @@ The demo only shows telemetry. Extend it so that, after the network comes back, 
 
 ---
 
-## 6. Make publishing safe right after `LunaLinkClient.StartAsync`
-
-**Label:** `bug`
-
-`LunaLinkClient` opens its outbox inside `ExecuteAsync`. An application that calls `SendTagDeltaAsync` immediately after `StartAsync` can reach the outbox before it is open and get `InvalidOperationException: Outbox is not initialized.` The README sample works around this by calling `outbox.InitializeAsync()` first. Make `SendTagDeltaAsync` and `SendEventAsync` wait for the outbox to be initialized instead.
-
-**Files:** `LunaLinkClient.cs`, `LunaLinkOutbox.cs`, a new test in `tests/LunaLink.Tests/ReliabilityTests.cs`.
-
-**Done when:** a test that starts a client and publishes without calling `InitializeAsync` passes reliably (run it in a loop), and the existing tests still pass.
-
----
-
-## 7. Add a CHANGELOG check to pull requests
+## 6. Add a CHANGELOG check to pull requests
 
 **Label:** `ci`
 

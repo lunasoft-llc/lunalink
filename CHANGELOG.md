@@ -4,6 +4,7 @@ This file lists every revision of the protocol specification ([docs/PROTOCOL.md]
 
 ## Unreleased
 
+- Fix: publishing right after `LunaLinkClient.StartAsync` no longer throws `InvalidOperationException: Outbox is not initialized.` Since .NET 10, `BackgroundService.StartAsync` returns before `ExecuteAsync` has opened the outbox. `LunaLinkOutbox` now opens itself on the first enqueue, and `InitializeAsync` can be called concurrently: every caller waits for the same initialization. Calling `InitializeAsync` first is still allowed but no longer required.
 - `demo/`: a one-command Docker demo (one master, two nodes, Toxiproxy) that cuts the network and shows 0 lost and 0 duplicated batches.
 - `tools/LunaLink.Benchmarks` (`lunalink-bench`): throughput, end-to-end latency and outbox drain measurements against a real master and real nodes. Results in [docs/benchmarks.md](docs/benchmarks.md).
 - Release workflow: pushing a `v*` tag builds, tests and packs, creates a GitHub Release from the matching section of this file, and pushes to NuGet when the `NUGET_API_KEY` secret is set.
