@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Protocol version | 1 |
-| Document revision | 2.0 (2026-12-03): per-node credentials, liveness, `Goodbye`, `Error`, windowed delivery, portable compression, browse, events, arrays, failover. See the [changelog](CHANGELOG.md). |
+| Document revision | 2.0 (2026-12-03): per-node credentials, liveness, `Goodbye`, `Error`, windowed delivery, portable compression, browse, events, arrays, failover. See the [changelog](../CHANGELOG.md). |
 | Reference implementation | `LunaLink` .NET library 2.0.0 (capability negotiation requires 1.1.0, every 2.0 feature requires 2.0.0) |
 | Status | Describes the protocol as implemented. Sections marked *informative* are guidance, everything else is normative. |
 
@@ -929,7 +929,7 @@ Every token used in `Hello.Capabilities` or `HelloAck.Capabilities`. Third parti
 
 ## 17. Versioning and deprecation policy
 
-- **Document revisions** follow `MAJOR.MINOR`. A minor revision only adds optional, negotiated features or clarifies text. A major revision may deprecate features. Every revision is listed in the [changelog](CHANGELOG.md).
+- **Document revisions** follow `MAJOR.MINOR`. A minor revision only adds optional, negotiated features or clarifies text. A major revision may deprecate features. Every revision is listed in the [changelog](../CHANGELOG.md).
 - **Frame version** (`Version` byte) changes only if the frame layout itself changes. Revision 2.0 keeps frame version 1: every new feature is negotiated with a capability token, so 1.x nodes and masters keep working unchanged.
 - **Deprecation.** A deprecated feature is marked as such in this document and stays supported for at least one further major revision before it can be removed. Removal never changes the meaning of an existing field or message type; numbers are never reused.
 - **Proposals** are made as issues with the "Protocol proposal" template and need a reference implementation and test vectors before they are accepted.

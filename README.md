@@ -1,23 +1,112 @@
-![LunaLink: a Ping frame shown byte for byte. The magic bytes 4c 4c 4e 4b spell LLNK, followed by version, type, flags, sequence, length, a MessagePack payload and a CRC-16.](https://raw.githubusercontent.com/lunasoft-llc/lunalink-examples/main/docs/assets/lunalink-banner-light.png)
-
 # LunaLink
+
+**Lossless store-and-forward telemetry from edge nodes to SCADA, even over flaky links.**
 
 [![NuGet](https://img.shields.io/nuget/v/LunaLink?style=flat-square&logo=nuget&label=nuget)](https://www.nuget.org/packages/LunaLink/)
 [![Downloads](https://img.shields.io/nuget/dt/LunaLink?style=flat-square&label=downloads)](https://www.nuget.org/packages/LunaLink/)
-[![LunaLink.Bridge.Mqtt](https://img.shields.io/nuget/vpre/LunaLink.Bridge.Mqtt?style=flat-square&logo=nuget&label=Bridge.Mqtt)](https://www.nuget.org/packages/LunaLink.Bridge.Mqtt/)
-[![LunaLink.OpcUa](https://img.shields.io/nuget/vpre/LunaLink.OpcUa?style=flat-square&logo=nuget&label=OpcUa)](https://www.nuget.org/packages/LunaLink.OpcUa/)
+[![CI](https://img.shields.io/github/actions/workflow/status/lunasoft-llc/lunalink/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/lunasoft-llc/lunalink/actions/workflows/ci.yml)
 [![.NET 10](https://img.shields.io/badge/.NET-10-15171a?style=flat-square)](https://dotnet.microsoft.com/)
-[![Examples](https://img.shields.io/badge/examples-GitHub-0d7a64?style=flat-square&logo=github)](https://github.com/lunasoft-llc/lunalink-examples)
 
-LunaLink moves real-time tag values from edge nodes (PLC gateways, field controllers, edge PCs) to a central master, and carries write commands back. It is a compact binary protocol and a .NET library built for SCADA and industrial IoT networks that drop, stall and reconnect.
+![Two edge nodes keep publishing while the network is cut for a few seconds. Their SQLite outboxes fill up, drain when the link returns, and the master reports 0 lost and 0 duplicated batches.](https://raw.githubusercontent.com/lunasoft-llc/lunalink/main/docs/assets/demo.gif)
 
-A node writes every batch to a local SQLite outbox and deletes it only after the master confirms it was processed. A durable sequence number lets the master reject duplicates and detect gaps, and a full-state resync recovers when history is no longer available. The protocol handles this, so your application code only publishes values and receives them.
+## Why LunaLink?
 
-LunaLink runs inside [Lunasoft SCADA](https://lunasoft.az/en/products/luna-scada) and can be embedded in any .NET 10 application.
+- **Nothing is lost when the link drops.** Every batch waits in a SQLite outbox on the node until the master confirms it was *processed*, not just received.
+- **No duplicates, no silent gaps.** A durable per-node sequence number lets the master drop resends and report missing batches, across restarts of either side.
+- **Remote writes that run once.** Write commands carry an ID and an expiry; a retried command returns its stored result instead of running again.
+- **From edge PCs to microcontrollers.** A .NET master and node, plus C (ESP32), Python and Go nodes, all built on one public spec with a conformance suite.
+
+## How it compares
+
+| | LunaLink | MQTT + Sparkplug B | OPC UA |
+|---|---|---|---|
+| **Guaranteed delivery / store-and-forward** | Built in: the node keeps each batch in a SQLite outbox until the master application acknowledges it | QoS 1/2 per hop (client to broker, broker to subscriber); Sparkplug data messages use QoS 0. Sparkplug defines an `is_historical` flag for buffered data, but buffering is left to the edge implementation | Subscriptions queue notifications on the server and republish missed ones while the session lasts; durable subscriptions and Historical Access are optional server features |
+| **Duplicate & gap detection** | Persistent per-node sequence: resends dropped, gaps reported, survives restarts | Sparkplug `seq` (0–255) reveals missing or out-of-order messages; the host requests a rebirth. QoS 1 can deliver twice | Sequence number per subscription; the client detects gaps and calls Republish |
+| **Remote writes with idempotency** | Command ID, expiry and a stored result per command | NCMD/DCMD carry no command ID or result | Write service returns a status code; no idempotency key |
+| **Microcontroller (ESP32/STM32) support** | ESP-IDF component for ESP32; the STM32 port is compile-tested only | Mature (ESP-MQTT ships with ESP-IDF; Eclipse Tahu for Sparkplug) | Possible with embedded stacks such as open62541, at a higher RAM and flash cost |
+| **Setup complexity** | A library in your .NET app, no broker; the master must run on .NET | A broker plus a Sparkplug host application; large vendor ecosystem | Server, certificates and an information model; the broadest vendor support in industrial automation |
+
+LunaLink does not replace MQTT or OPC UA: they are open standards with far wider vendor support. It covers the link from the edge to the master, and works alongside them through [`LunaLink.Bridge.Mqtt`](https://github.com/lunasoft-llc/lunalink/tree/main/extensions/LunaLink.Bridge.Mqtt) (JSON or Sparkplug B) and [`LunaLink.OpcUa`](https://github.com/lunasoft-llc/lunalink/tree/main/extensions/LunaLink.OpcUa) (an OPC UA server for master data), both in preview.
+
+## Quick start
+
+### 1. Watch it survive an outage (Docker, about a minute)
 
 ```shell
+git clone https://github.com/lunasoft-llc/lunalink.git
+cd lunalink/demo
+docker compose up
+```
+
+One master, two edge nodes and Toxiproxy start. The links are cut for five seconds while the nodes keep publishing; when they return, the outboxes drain and the master prints `RESULT: 0 lost, 0 duplicates`. Details in [demo/README.md](https://github.com/lunasoft-llc/lunalink/blob/main/demo/README.md).
+
+### 2. Use it in your code
+
+```shell
+dotnet new console -n LunaLinkHello && cd LunaLinkHello
 dotnet add package LunaLink
 ```
+
+Replace `Program.cs` with a master and a node in one process, then `dotnet run`:
+
+```csharp
+using LunaLink;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+
+// Master: receives every batch exactly as the node sent it, in order.
+var masterOptions = Options.Create(new LunaLinkOptions { Port = 7788, AuthToken = "change-me" });
+var tracker = new LunaLinkNodeTracker(NullLogger<LunaLinkNodeTracker>.Instance);
+using var master = new LunaLinkServer(NullLogger<LunaLinkServer>.Instance, masterOptions, tracker, new PrintingMaster());
+await master.StartAsync(CancellationToken.None);
+
+// Node: each value is written to a SQLite outbox and stays there until the master confirms it.
+var nodeOptions = Options.Create(new LunaLinkOptions
+{
+    MasterHost = "127.0.0.1", Port = 7788, NodeId = "line-1", AuthToken = "change-me"
+});
+await using var outbox = new LunaLinkOutbox(nodeOptions, NullLogger<LunaLinkOutbox>.Instance);
+await outbox.InitializeAsync();
+using var node = new LunaLinkClient(NullLogger<LunaLinkClient>.Instance, nodeOptions, new QuietNode(), outbox);
+await node.StartAsync(CancellationToken.None);
+
+var temperature = Guid.NewGuid();
+for (var i = 0; i < 10; i++)
+{
+    await node.SendTagDeltaAsync(
+        [(temperature, "line1.temperature", 20.0 + i, LunaLinkQuality.Good, DateTimeOffset.UtcNow, LunaLinkDataType.Float64)]);
+    await Task.Delay(500);
+}
+
+sealed class PrintingMaster : ILunaLinkServerCallback
+{
+    public Task OnNodeHelloAsync(string nodeId, string nodeName, string remoteEndpoint, CancellationToken ct) =>
+        Task.CompletedTask;
+
+    public Task ProcessBatchAsync(string nodeId, long nodeSequence, IReadOnlyList<LunaLinkDataPoint> points, CancellationToken ct)
+    {
+        foreach (var p in points) Console.WriteLine($"{nodeId} #{nodeSequence}: {p.TagName} = {p.Value}");
+        return Task.CompletedTask;
+    }
+
+    public Task<List<LunaLinkTagSnapshot>> GetSnapshotAsync(IEnumerable<Guid>? tagIds, CancellationToken ct) =>
+        Task.FromResult(new List<LunaLinkTagSnapshot>());
+}
+
+sealed class QuietNode : ILunaLinkClientCallback
+{
+    public Task<List<LunaLinkTagSnapshot>> GetSnapshotAsync(IEnumerable<Guid>? tagIds, CancellationToken ct) =>
+        Task.FromResult(new List<LunaLinkTagSnapshot>());
+    public Task ProcessDataPointAsync(Guid tagId, string? tagName, object? value, LunaLinkQuality quality,
+        DateTimeOffset timestamp, LunaLinkDataType dataType) => Task.CompletedTask;
+    public Task<bool> WriteTagAsync(Guid tagId, string? tagName, object? value, CancellationToken ct) => Task.FromResult(false);
+    public Task<int> GetConnectedDeviceCountAsync(CancellationToken ct) => Task.FromResult(0);
+}
+```
+
+In a real deployment the master and the nodes run on different machines, usually as hosted services: see [Hosting with dependency injection](#hosting-with-dependency-injection).
+
+Release notes for every version are in the [changelog](https://github.com/lunasoft-llc/lunalink/blob/main/CHANGELOG.md).
 
 ## At a glance
 
@@ -33,36 +122,6 @@ dotnet add package LunaLink
 | **Constrained nodes** | Per-node negotiation of compression and maximum payload size; a C node for ESP32 and STM32 |
 | **Open** | Public [specification](https://github.com/lunasoft-llc/lunalink/blob/main/docs/PROTOCOL.md), [conformance tool](#conformance), Wireshark dissector, Python and Go nodes |
 
-## What's new in 2.0
-
-LunaLink 2.0 implements protocol revision 2.0. The frame format is unchanged and every new feature is negotiated, so 1.x nodes and masters keep working with 2.0 peers. The full list is in the [changelog](https://github.com/lunasoft-llc/lunalink/blob/main/docs/CHANGELOG.md).
-
-- **Node identity.** Per-node tokens (`AuthMode = PerNode`) or client certificates bound to the NodeId (`AuthMode = Certificate`). One node's credentials can no longer impersonate another node.
-- **Authorization.** Each node may publish only its own tags, and the master writes only tags marked writable.
-- **Liveness.** A node that stops sending heartbeats is marked offline within a few intervals; planned stops send `Goodbye`; the master reports why every session ended.
-- **Faster catch-up.** Windowed delivery sends up to 16 batches per round trip by default, which replays a backlog over a 600 ms link more than ten times faster.
-- **Tag metadata and browse.** Units, ranges, descriptions and paths travel with the inventory, and `LunaLinkNodeTracker.BrowseAsync` lists a node's tags without prior configuration.
-- **Events and alarms.** Events travel through the durable outbox and reach the master exactly once; operators acknowledge them back to the node.
-- **Arrays and blobs.** `Int64Array`, `Float64Array`, `StringArray` and `Blob` data types.
-- **Batch callback and exactly-once processing.** `ProcessBatchAsync(nodeId, nodeSequence, points, ct)` replaces the per-value callback, and a transactional inbox store can commit values and sequence in one database transaction.
-- **Master failover.** Nodes take a list of masters; masters share an inbox and hold a lease per node.
-- **Observability.** A `LunaLink` meter and activity source, and health checks for master and node.
-- **Bridges (preview).** [`LunaLink.Bridge.Mqtt`](https://github.com/lunasoft-llc/lunalink/tree/main/extensions/LunaLink.Bridge.Mqtt) mirrors master data to MQTT as JSON or Sparkplug B, and [`LunaLink.OpcUa`](https://github.com/lunasoft-llc/lunalink/tree/main/extensions/LunaLink.OpcUa) exposes nodes and tags as an OPC UA server. Both ship as `2.0.0-preview.1`.
-- **Breaking:** `IsChaosMode` is removed, `LunaLinkInbox` is replaced by `LunaLinkSqliteInboxStore`, and `ProcessDataPointAsync` on the master callback is obsolete (it still works through the default `ProcessBatchAsync`).
-
-## What's new in 1.2
-
-- **Free and open source.** LunaLink is now MIT licensed. The 50-tag limit, license keys, online validation and obfuscation are gone, and the offline outbox works for everyone. `LunaLinkOptions.LicenseKey` is ignored and marked obsolete.
-
-## What's new in 1.1
-
-- **Capability negotiation.** A node can ask the master never to compress frames and to keep every payload under a size it chooses. Snapshots and broadcasts are split to fit. This opens LunaLink to microcontroller nodes.
-- **Hardened master.** Requests are served only after a successful Hello, rejected and silent connections are closed, and stale connections no longer remove a reconnected node.
-- **Outbox fix.** An outbox that once reached its size limit accepts new batches again after it drains.
-- **Package fix (1.1.1).** The package now declares its `Microsoft.Extensions` dependencies, so it also builds in projects without the generic host.
-- **Client fix (1.1.3).** Stopping a `LunaLinkClient` now closes its connection, so the master sees the node go offline immediately instead of when the process exits.
-- **Storage fix (1.1.4).** LunaLink no longer stores its databases in the working directory on Linux hosts without `~/.local/share`; see [Data directory](#data-directory).
-
 ## Official examples
 
 The [LunaLink Examples repository](https://github.com/lunasoft-llc/lunalink-examples) contains complete Windows Forms Master and Node applications with lifecycle controls, live telemetry, structured logs, configuration, TLS guidance, and troubleshooting.
@@ -71,7 +130,36 @@ The [LunaLink Examples repository](https://github.com/lunasoft-llc/lunalink-exam
 git clone https://github.com/lunasoft-llc/lunalink-examples.git
 ```
 
-## Quick start
+## How it works
+
+![LunaLink: a Ping frame shown byte for byte. The magic bytes 4c 4c 4e 4b spell LLNK, followed by version, type, flags, sequence, length, a MessagePack payload and a CRC-16.](https://raw.githubusercontent.com/lunasoft-llc/lunalink-examples/main/docs/assets/lunalink-banner-light.png)
+
+LunaLink moves real-time tag values from edge nodes (PLC gateways, field controllers, edge PCs) to a central master, and carries write commands back. It is a compact binary protocol and a .NET library built for SCADA and industrial IoT networks that drop, stall and reconnect.
+
+A node writes every batch to a local SQLite outbox and deletes it only after the master confirms it was processed. A durable sequence number lets the master reject duplicates and detect gaps, and a full-state resync recovers when history is no longer available. The protocol handles this, so your application code only publishes values and receives them.
+
+LunaLink runs inside [Lunasoft SCADA](https://lunasoft.az/en/products/luna-scada) and can be embedded in any .NET 10 application.
+
+```text
+ Edge node                         Master
+    |                                 |
+    |------ Hello + authentication -->|
+    |<--------- Accepted -------------|
+    |------ Ordered tag delta -------->|
+    |<------- Application ACK --------|
+    |------ Heartbeat + inventory ---->|
+    |<--------- Heartbeat ACK --------|
+    |<------- Remote tag write -------|
+    |--------- Write result ---------->|
+```
+
+Every frame has a fixed header, protocol version, message type, flags, sequence number, payload length, and CRC-16 integrity value. Payloads are MessagePack encoded and larger payloads are compressed with LZ4.
+
+When a node is offline, tag batches are stored in SQLite. Confirmed batches are removed only after the master returns an application-level acknowledgement. Large backlogs can be replaced safely by a current full-state baseline while normal-sized backlogs retain ordered replay.
+
+## Hosting with dependency injection
+
+The snippets below register the master and the node with the .NET generic host (`Microsoft.Extensions.Hosting`), the usual setup for services and ASP.NET Core applications.
 
 ### 1. Run a master
 
@@ -212,25 +300,6 @@ public sealed class TelemetryPublisher(ILunaLinkClient client)
 ```
 
 The client reconnects and replays pending data automatically.
-
-## How it works
-
-```text
- Edge node                         Master
-    |                                 |
-    |------ Hello + authentication -->|
-    |<--------- Accepted -------------|
-    |------ Ordered tag delta -------->|
-    |<------- Application ACK --------|
-    |------ Heartbeat + inventory ---->|
-    |<--------- Heartbeat ACK --------|
-    |<------- Remote tag write -------|
-    |--------- Write result ---------->|
-```
-
-Every frame has a fixed header, protocol version, message type, flags, sequence number, payload length, and CRC-16 integrity value. Payloads are MessagePack encoded and larger payloads are compressed with LZ4.
-
-When a node is offline, tag batches are stored in SQLite. Confirmed batches are removed only after the master returns an application-level acknowledgement. Large backlogs can be replaced safely by a current full-state baseline while normal-sized backlogs retain ordered replay.
 
 ## Configuration
 
@@ -438,6 +507,7 @@ Both sides need LunaLink 1.1 or later. If a node requests these limits and the m
 - Corrupt outbox databases are quarantined instead of silently reused.
 - Reconnect and replay preserve ordering during normal recovery.
 - Full-state resync resolves large or unavailable sequence gaps.
+- Large backlogs are collapsed by default: when `HistorySyncMode` is not `Full` and `OutboxReplayCollapseThreshold` (default 1,024) or more batches are pending, the node replaces them with one full-state resync. The master then holds the latest value of every tag, but not the intermediate values. Set `OutboxReplayCollapseThreshold = 0` to replay every batch, as the [demo](https://github.com/lunasoft-llc/lunalink/blob/main/demo/README.md) does.
 - Delivery to your master callback is at least once: a batch can be delivered again if the master stops between processing and recording it. Keep processing idempotent, for example keyed by tag and timestamp, or implement `ILunaLinkTransactionalInbox` on your inbox store to commit values and sequence in one transaction (exactly once).
 - Events are deduplicated by event ID on the master.
 
