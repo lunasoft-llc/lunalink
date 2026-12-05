@@ -5,6 +5,7 @@ This file lists every revision of the protocol specification ([docs/PROTOCOL.md]
 ## Unreleased
 
 - `demo/`: a one-command Docker demo (one master, two nodes, Toxiproxy) that cuts the network and shows 0 lost and 0 duplicated batches.
+- `tools/LunaLink.Benchmarks` (`lunalink-bench`): throughput, end-to-end latency and outbox drain measurements against a real master and real nodes. Results in [docs/benchmarks.md](docs/benchmarks.md).
 - The README opens with the demo, a comparison with MQTT + Sparkplug B and OPC UA, and a minimal code sample. The release notes moved from the README to this file.
 
 ## LunaLink 2.0.1 (2026-12-03)

@@ -106,6 +106,8 @@ sealed class QuietNode : ILunaLinkClientCallback
 
 In a real deployment the master and the nodes run on different machines, usually as hosted services: see [Hosting with dependency injection](#hosting-with-dependency-injection).
 
+**Performance:** on a laptop NVMe SSD, with every batch durably committed on both sides, a master handles about 250 batches/s, or 52,000 values/s in batches of 1,000, with a p50 end-to-end latency of 2 ms. Method and full results: [docs/benchmarks.md](https://github.com/lunasoft-llc/lunalink/blob/main/docs/benchmarks.md).
+
 Release notes for every version are in the [changelog](https://github.com/lunasoft-llc/lunalink/blob/main/CHANGELOG.md).
 
 ## At a glance
