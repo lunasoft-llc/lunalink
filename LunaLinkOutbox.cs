@@ -115,6 +115,8 @@ public sealed class LunaLinkOutbox : IAsyncDisposable
             UPDATE outbox SET sequence=id WHERE sequence IS NULL;
             UPDATE metadata SET value=MAX(value, COALESCE((SELECT MAX(sequence)+1 FROM outbox), 1)) WHERE key='next_sequence';
             CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_sequence ON outbox(sequence);
+            -- Retention runs on every enqueue; without this index it scans the whole outbox each time.
+            CREATE INDEX IF NOT EXISTS idx_outbox_created_at ON outbox(created_at);
             """;
         await migrate.ExecuteNonQueryAsync(ct);
         _logger.LogInformation("LunaLink outbox initialized at {Path}", _dbPath);

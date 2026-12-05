@@ -37,8 +37,8 @@ Master, nodes and all SQLite files share one machine and one disk, so they compe
 
 | Outbox drain, 20,000 batches of 10 values | Seconds | Batches/s | Values/s |
 |---|---:|---:|---:|
-| Queue while the master is down | 117.4 | 170 | 1,704 |
-| Replay after the master starts | 52.5 | 381 | 3,811 |
+| Queue while the master is down | 17.7 | 1,127 | 11,273 |
+| Replay after the master starts | 50.2 | 398 | 3,981 |
 
 ### Linux in a Docker Desktop VM, same laptop
 
@@ -59,8 +59,8 @@ Master, nodes and all SQLite files share one machine and one disk, so they compe
 
 | Outbox drain, 20,000 batches of 10 values | Seconds | Batches/s | Values/s |
 |---|---:|---:|---:|
-| Queue while the master is down | 80.1 | 250 | 2,496 |
-| Replay after the master starts | 104.6 | 191 | 1,913 |
+| Queue while the master is down | 26.2 | 763 | 7,628 |
+| Replay after the master starts | 105.2 | 190 | 1,902 |
 
 No run delivered a batch twice to the master callback, and the drain runs delivered all 20,000 batches.
 
@@ -68,7 +68,7 @@ No run delivered a batch twice to the master callback, and the drain runs delive
 
 - **The batch rate is bound by fsync.** Each batch is committed on the node when it is queued, when its send attempt is recorded and when it is deleted, and once more in the master inbox, each time with `synchronous=FULL`. One node and four nodes reach almost the same total on Windows because they share one disk. Larger batches cost little more per commit, which is why values/s grows almost tenfold from 100 to 1,000 values per batch. If you sample many tags, send one batch per scan cycle rather than one per value.
 - **The Linux latency tail comes from the VM's disk.** The p50 is close to Windows, but p95 and p99 are 60 to 70 ms, which matches slow fsyncs on the Docker Desktop virtual disk. These numbers say little about Linux on bare metal; a run on real Linux hardware would be a better reference.
-- **Queueing slows down as the outbox grows.** In an earlier 2,000-batch smoke run on the same Windows laptop the offline queue rate was about 1,050 batches/s; over 20,000 batches it averaged 170 batches/s. Each insert also applies the retention rule and checks the database size, which likely gets more expensive with a larger outbox. This is worth a closer look.
+- **Queueing no longer slows down as the outbox grows.** Up to 2.0.1, every enqueue applied the retention rule with a full scan of the outbox, because `created_at` had no index. The queue rate fell from about 1,100 batches/s with an empty outbox to about 100 batches/s at 20,000 pending batches (170 batches/s on average over the whole 20,000-batch run on Windows, 250 on Linux). With the index added in the next release, the rate stays at about 1,100 batches/s throughout; the drain tables above were measured with the fix.
 - These are single-machine numbers with no network latency. Over a real link, the delivery window (16 batches by default) decides how much of the round trip is hidden.
 
 ## Run it yourself
