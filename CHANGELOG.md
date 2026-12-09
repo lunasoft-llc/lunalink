@@ -2,6 +2,18 @@
 
 This file lists every revision of the protocol specification ([docs/PROTOCOL.md](docs/PROTOCOL.md)) and every release of the .NET reference library. The versioning and deprecation rules are in section 17 of the specification.
 
+## LunaLink 2.0.3 (2026-12-09)
+
+Documentation release. No library or protocol change; the package is republished so its README matches the repository.
+
+- README: the configuration table now lists every setting bound from configuration, including `DetailedRejectReasons` (added in 2.0.1), `EnableTcpKeepAlive`, the TLS certificate settings, `ForwardSubscribedValues`, `AcceptMasterDeltas`, `HistorySyncStatePath` and `HealthOutboxBatchThreshold`.
+- README, demo and benchmarks: no explicit `outbox.InitializeAsync()` call, which is not required since 2.0.2.
+
+### Repository
+
+- The libFuzzer run moved to its own weekly workflow and keeps its grown corpus between runs.
+- The NuGet publish workflow fails the step when any `dotnet` command fails.
+
 ## LunaLink 2.0.2 (2026-12-05)
 
 Two fixes in the node outbox. No protocol change.
