@@ -309,7 +309,11 @@ The client reconnects and replays pending data automatically.
 | `Port` | `7788` | Both | TCP port |
 | `UseTls` | `false` | Both | Enables TLS transport |
 | `AuthToken` | `null` | Both | Shared authentication token |
+| `EnableTcpKeepAlive` | `true` | Both | Enables TCP keepalive on the socket as a second liveness check |
+| `CertificatePath` / `CertificatePassword` | `null` | Master | PFX certificate the master presents when `UseTls` is set |
+| `ClientCertificateRequired` | `false` | Master | Requires a client certificate from every node (always on in `Certificate` mode) |
 | `HandshakeTimeoutSeconds` | `10` | Master | Time a new connection has to finish TLS and send a valid Hello before it is closed |
+| `DetailedRejectReasons` | `false` | Master | Sends nodes the precise reason a Hello was refused. Off by default: `unknown-node` and `node-disabled` are sent as `invalid-credentials`, so a peer cannot probe which NodeIds exist. The log and metrics always keep the precise reason |
 | `MasterHost` | `null` | Node | Master hostname or IP address |
 | `NodeId` | persisted generated ID | Node | Explicit identity, or an automatically generated identity retained across restarts |
 | `CommandStatePath` | `null` | Node | SQLite file for node identity and write results. Defaults to `commands.db` in the [data directory](#data-directory) |
@@ -325,6 +329,8 @@ The client reconnects and replays pending data automatically.
 | `HistorySyncMode` | `Parallel` | Node | `Discard`, `Full`, or `Parallel` |
 | `HistoryBatchSize` | `2000` | Node | Samples per history batch |
 | `HistoryBatchDelayMilliseconds` | `100` | Node | Delay between history batches |
+| `HistorySyncStatePath` | `null` | Node | File that keeps the history sync position across restarts. When not set, history sync starts from the beginning after a restart |
+| `HealthOutboxBatchThreshold` | `1000` | Node | Pending outbox batches above which the node health check reports degraded |
 | `AuthMode` | `Shared` | Master | `Shared`, `PerNode` or `Certificate` (see [Node identity](#node-identity-and-authorization)) |
 | `NodeRegistryPath` | `null` | Master | JSON node registry for `PerNode` and `Certificate` modes |
 | `ClientCertificateAuthorityPath` | `null` | Master | CA that issues node certificates in `Certificate` mode |
@@ -337,12 +343,16 @@ The client reconnects and replays pending data automatically.
 | `MaxUnauthenticatedConnections` | `512` | Master | Pre-authentication limit in total |
 | `FailedHelloLimit` / `FailedHelloWindowSeconds` | `5` / `60` | Master | Failed Hello attempts before an exponential lockout |
 | `MaxDeliveryWindow` | `64` | Master | Largest delivery window granted |
+| `ForwardSubscribedValues` | `true` | Master | Forwards values received from a node to other nodes that subscribed to them and negotiated `master-delta` |
 | `InboxPath` | `null` | Master | SQLite inbox file. Defaults to `master-inbox.db` in the data directory |
 | `EnableFailoverLeases` / `MasterId` / `LeaseSeconds` | `false` / generated per process / `15` | Master | Failover pair sharing one inbox |
 | `MasterEndpoints` | `[]` | Node | Masters to try in order, as `host:port` |
 | `DeliveryWindow` | `16` | Node | Batches in flight before waiting for acknowledgements |
 | `UseLz4Block` | `true` | Node | Offer the portable compression container |
+| `AcceptMasterDeltas` | `true` | Node | Applies values of other nodes' tags that the master forwards for this node's subscriptions (`master-delta`) |
 | `PinnedServerCertificateSha256` | `null` | Node | Accept only this master certificate (hex SHA-256) |
+| `ValidateServerCertificate` | `true` | Node | Validates the master certificate. Turn off only in controlled development environments |
+| `ClientCertificatePath` / `ClientCertificatePassword` | `null` | Node | PFX client certificate for mutual TLS |
 | `MaxArrayValueBytes` | `1 MiB` | Both | Largest encoded array or blob value |
 | `AllowNoCrc` | `true` | Both | Skip the CRC on TLS connections when both sides agree |
 
